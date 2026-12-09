@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"os"
+	"slices"
+	"strings"
 
 	"github.com/sipeed/picoclaw/pkg/config"
 )
@@ -171,4 +174,29 @@ func toChannelConfig(cfg *config.Config, list []string) (*config.ChannelsConfig,
 		result[name] = bc
 	}
 	return &result, nil
+}
+
+// forceRestartChannels makes Manager.Reload restart the WhatsApp login although its config did not change.
+// Reload only restarts channels whose config hash changed, so /reload (hermes /waqr) never started a new QR login.
+// hermes creates the trigger file (WHATSAPP_RELOGIN_FILE, default /tmp/whatsapp_relogin) right before POST /reload.
+func forceRestartChannels(running map[string]Channel, list map[string]string, added, removed []string) ([]string, []string) {
+	path := strings.TrimSpace(os.Getenv("WHATSAPP_RELOGIN_FILE"))
+	if path == "" {
+		path = "/tmp/whatsapp_relogin"
+	}
+	if _, err := os.Stat(path); err != nil {
+		return added, removed
+	}
+	_ = os.Remove(path)
+	const name = "whatsapp_native"
+	if _, enabled := list[name]; !enabled {
+		return added, removed
+	}
+	if _, ok := running[name]; ok && !slices.Contains(removed, name) { // only a live channel can be stopped
+		removed = append(removed, name)
+	}
+	if !slices.Contains(added, name) {
+		added = append(added, name)
+	}
+	return added, removed
 }

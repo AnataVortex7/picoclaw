@@ -1885,6 +1885,7 @@ func (m *Manager) Reload(ctx context.Context, cfg *config.Config) error {
 
 	list := toChannelHashes(cfg)
 	added, removed := compareChannels(m.channelHashes, list)
+	added, removed = forceRestartChannels(m.channels, list, added, removed)
 
 	deferFuncs := make([]func(), 0, len(removed)+len(added))
 	for _, name := range removed {

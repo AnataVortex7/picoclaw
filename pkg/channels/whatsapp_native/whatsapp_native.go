@@ -21,6 +21,7 @@ import (
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -111,7 +112,11 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 		return fmt.Errorf("enable foreign keys: %w", err)
 	}
 
-	waLogger := waLog.Stdout("WhatsApp", "WARN", true)
+	waLevel := strings.ToUpper(strings.TrimSpace(os.Getenv("WHATSAPP_LOG_LEVEL")))
+	if waLevel == "" {
+		waLevel = "INFO" // connection lifecycle lines make "no QR" debuggable; set WHATSAPP_LOG_LEVEL=WARN to silence
+	}
+	waLogger := waLog.Stdout("WhatsApp", waLevel, true)
 	container := sqlstore.NewWithDB(db, sqliteDriver, waLogger)
 	if err = container.Upgrade(ctx); err != nil {
 		_ = db.Close()
@@ -123,6 +128,12 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 		_ = container.Close()
 		return fmt.Errorf("get device store: %w", err)
 	}
+
+	// WhatsApp rejects outdated client versions ("Client outdated (405)"); the version baked into this whatsmeow
+	// release is old. Priority: WHATSAPP_CLIENT_VERSION env > version file written by hermes (wa_version.py, < 24h old)
+	// > latest from web.whatsapp.com > built-in fallback.
+	logger.WarnCF("whatsapp", "WhatsApp channel starting", map[string]any{"store": c.storePath, "linked": deviceStore.ID != nil})
+	setWhatsAppClientVersion(ctx)
 
 	client := whatsmeow.NewClient(deviceStore, waLogger)
 
@@ -179,8 +190,16 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 		c.reconnectMu.Unlock()
 		go func() {
 			defer c.wg.Done()
+			qrCount := 0
+			watchdog := time.NewTimer(45 * time.Second)
+			defer watchdog.Stop()
 			for {
 				select {
+				case <-watchdog.C:
+					if qrCount == 0 {
+						logger.WarnCF("whatsapp", "no QR code after 45s", map[string]any{
+							"connected": client.IsConnected(), "logged_in": client.IsLoggedIn()})
+					}
 				case <-c.runCtx.Done():
 					return
 				case evt, ok := <-qrChan:
@@ -188,19 +207,23 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 						return
 					}
 					if evt.Event == "code" {
-						logger.InfoCF("whatsapp", "Scan this QR code with WhatsApp (Linked Devices):", nil)
+						qrCount++
+						writeWhatsAppQRFile(evt.Code)
+						logger.WarnCF("whatsapp", "QR code generated (scan it: WhatsApp > Linked devices)", map[string]any{"n": qrCount})
 						qrterminal.GenerateWithConfig(evt.Code, qrterminal.Config{
 							Level:      qrterminal.L,
 							Writer:     os.Stdout,
 							HalfBlocks: true,
 						})
 					} else {
-						logger.InfoCF("whatsapp", "WhatsApp login event", map[string]any{"event": evt.Event})
+						clearWhatsAppQRFile()
+						logger.WarnCF("whatsapp", "WhatsApp login event", map[string]any{"event": evt.Event})
 					}
 				}
 			}
 		}()
 	} else {
+		clearWhatsAppQRFile() // already linked: no stale QR
 		if err := client.Connect(); err != nil {
 			return fmt.Errorf("connect: %w", err)
 		}
@@ -456,4 +479,96 @@ func parseJID(s string) (types.JID, error) {
 		return types.ParseJID(s)
 	}
 	return types.NewJID(s, types.DefaultUserServer), nil
+}
+
+// fallbackWAVersion is used when the latest version cannot be fetched and WHATSAPP_CLIENT_VERSION is not set.
+var fallbackWAVersion = store.WAVersionContainer{2, 3000, 1057574009}
+
+func setWhatsAppClientVersion(ctx context.Context) {
+	if env := strings.TrimSpace(os.Getenv("WHATSAPP_CLIENT_VERSION")); env != "" {
+		if v, err := store.ParseVersion(env); err == nil && !v.IsZero() {
+			applyWAVersion(v)
+			logger.WarnCF("whatsapp", "WhatsApp client version from WHATSAPP_CLIENT_VERSION", map[string]any{"version": v.String()})
+			return
+		} else if err != nil {
+			logger.WarnCF("whatsapp", "invalid WHATSAPP_CLIENT_VERSION, ignoring", map[string]any{"error": err.Error()})
+		}
+	}
+	if v, ok := versionFromFile(); ok {
+		applyWAVersion(v)
+		logger.WarnCF("whatsapp", "WhatsApp client version from version file", map[string]any{"version": v.String(), "file": waVersionFilePath()})
+		return
+	}
+	vctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	latest, err := whatsmeow.GetLatestVersion(vctx, nil)
+	if err == nil && latest != nil && !latest.IsZero() {
+		applyWAVersion(*latest)
+		logger.WarnCF("whatsapp", "WhatsApp client version fetched from web.whatsapp.com", map[string]any{"version": latest.String()})
+		return
+	}
+	applyWAVersion(fallbackWAVersion)
+	logger.WarnCF("whatsapp", "could not fetch the latest WhatsApp version, using built-in fallback", map[string]any{"version": fallbackWAVersion.String(), "error": fmt.Sprint(err)})
+}
+
+// whatsAppQRFilePath is where the raw QR string of the current login attempt is written, so that another process
+// (the hermes /waqr command) can render it as an image. Removed again when the login ends or the device is linked.
+func whatsAppQRFilePath() string {
+	if p := strings.TrimSpace(os.Getenv("WHATSAPP_QR_FILE")); p != "" {
+		return p
+	}
+	return "/tmp/whatsapp_qr.txt"
+}
+
+func writeWhatsAppQRFile(code string) {
+	path := whatsAppQRFilePath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(code), 0o600); err != nil {
+		logger.WarnCF("whatsapp", "could not write QR file", map[string]any{"error": err.Error()})
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		logger.WarnCF("whatsapp", "could not publish QR file", map[string]any{"error": err.Error()})
+	}
+}
+
+func clearWhatsAppQRFile() {
+	_ = os.Remove(whatsAppQRFilePath())
+}
+
+func waVersionFilePath() string {
+	if p := strings.TrimSpace(os.Getenv("WHATSAPP_VERSION_FILE")); p != "" {
+		return p
+	}
+	return "/tmp/wa_version.txt"
+}
+
+// versionFromFile returns the version written by hermes' wa_version.py, if the file exists, is valid and fresh.
+func versionFromFile() (store.WAVersionContainer, bool) {
+	path := waVersionFilePath()
+	info, err := os.Stat(path)
+	if err != nil || time.Since(info.ModTime()) > 24*time.Hour {
+		return store.WAVersionContainer{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return store.WAVersionContainer{}, false
+	}
+	v, err := store.ParseVersion(strings.TrimSpace(string(data)))
+	if err != nil || v.IsZero() {
+		return store.WAVersionContainer{}, false
+	}
+	return v, true
+}
+
+// applyWAVersion sets the WhatsApp Web version AND the AppVersion that is really sent on the wire.
+// whatsmeow (v0.0.0-20260219150138) builds store.BaseClientPayload once at init from its built-in version, and
+// store.SetWAVersion does not touch it, so WhatsApp kept receiving the old version ("Client outdated (405)", no QR)
+// even when a newer one was configured. Newer whatsmeow versions fixed this upstream.
+func applyWAVersion(v store.WAVersionContainer) {
+	store.SetWAVersion(v)
+	if store.BaseClientPayload != nil && store.BaseClientPayload.UserAgent != nil {
+		store.BaseClientPayload.UserAgent.AppVersion = v.ProtoAppVersion()
+	}
 }
