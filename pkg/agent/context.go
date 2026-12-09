@@ -800,7 +800,7 @@ func formatCurrentSenderLine(senderID, senderDisplayName string) string {
 }
 
 func (cb *ContextBuilder) buildDynamicContext(
-	channel, chatID, senderID, senderDisplayName string,
+	channel, chatID, senderID, senderDisplayName, sessionKey string,
 ) string {
 	now := time.Now().Format("2006-01-02 15:04 (Monday)")
 	rt := fmt.Sprintf("%s %s, Go %s", runtime.GOOS, runtime.GOARCH, runtime.Version())
@@ -810,6 +810,9 @@ func (cb *ContextBuilder) buildDynamicContext(
 
 	if channel != "" && chatID != "" {
 		fmt.Fprintf(&sb, "\n\n## Current Session\nChannel: %s\nChat ID: %s", channel, chatID)
+		if sessionKey != "" {
+			fmt.Fprintf(&sb, "\nSession: %s", sessionKey)
+		}
 	}
 	if senderLine := formatCurrentSenderLine(senderID, senderDisplayName); senderLine != "" {
 		fmt.Fprintf(&sb, "\n\n## Current Sender\n%s", senderLine)
@@ -915,6 +918,7 @@ func (cb *ContextBuilder) BuildMessagesFromPrompt(req PromptBuildRequest) []prov
 			req.ChatID,
 			req.SenderID,
 			req.SenderDisplayName,
+			req.SessionKey,
 		)
 		dynamicChars = len(dynamicCtx)
 		runtimePart := PromptPart{

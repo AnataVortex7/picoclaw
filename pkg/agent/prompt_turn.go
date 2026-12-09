@@ -23,6 +23,7 @@ func promptBuildRequestForTurn(
 		Media:             append([]string(nil), media...),
 		Channel:           ts.channel,
 		ChatID:            ts.chatID,
+		SessionKey:        ts.sessionKey,
 		SenderID:          ts.opts.Dispatch.SenderID(),
 		SenderDisplayName: ts.opts.SenderDisplayName,
 		ActiveSkills:      activeSkillNames(ts.agent, ts.opts),

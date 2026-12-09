@@ -112,6 +112,7 @@ type PromptBuildRequest struct {
 
 	Channel           string
 	ChatID            string
+	SessionKey        string
 	SenderID          string
 	SenderDisplayName string
 
