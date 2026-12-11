@@ -101,6 +101,7 @@ func NewAgentLoop(
 
 	// Register shared tools to all agents (now that al is created)
 	registerSharedTools(al, cfg, msgBus, registry, provider)
+	al.installPersona()
 
 	return al
 }
