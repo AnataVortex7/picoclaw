@@ -1,0 +1,22 @@
+{
+  "enabled": true,
+  "delay_seconds": 240,
+  "model": "YOUR-LITE-MODEL-NAME-FROM-model_list",
+  "tools": [],
+  "temperature": 0.2,
+  "max_output_tokens": 120,
+  "max_reply_chars": 280,
+  "max_parts": 2,
+  "history_window": 6,
+  "max_input_chars": 600,
+  "fallback_reply": "Aata jara kamat aahe, nantar bolto",
+  "roman_only": true,
+  "blocked_words": ["ji", "kya haal", "theek hai", "kripya", "nishchit"],
+  "learn_consent": true,
+  "learn_daily": "apply",
+  "learn_target": "learned",
+  "learn_hour": 4,
+  "learn_utc_offset_min": 330,
+  "learn_channels": ["telegram"],
+  "notify_owner": true
+}

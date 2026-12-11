@@ -7,6 +7,7 @@ package commands
 func BuiltinDefinitions() []Definition {
 	defs := []Definition{
 		startCommand(),
+		personaCommand(),
 		helpCommand(),
 		stopCommand(),
 		showCommand(),

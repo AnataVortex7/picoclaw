@@ -90,6 +90,16 @@ func NewAgentInstance(
 	allowWritePaths := compilePatterns(cfg.Tools.AllowWritePaths)
 	agentToolAllowlist := resolveAgentToolAllowlist(definition)
 	agentMCPServerAllowlist := resolveAgentMCPServerAllowlist(definition)
+	if agentCfg != nil && agentCfg.ForcedToolAllowlist != nil {
+		// Enforced in code (persona agent): AGENT.md cannot widen it.
+		agentToolAllowlist = make([]string, 0, len(agentCfg.ForcedToolAllowlist))
+		for _, n := range agentCfg.ForcedToolAllowlist {
+			agentToolAllowlist = append(agentToolAllowlist, strings.ToLower(strings.TrimSpace(n)))
+		}
+	}
+	if agentCfg != nil && agentCfg.ForceNoMCP {
+		agentMCPServerAllowlist = map[string]struct{}{}
+	}
 
 	toolsRegistry := tools.NewToolRegistry()
 	toolsRegistry.SetAllowlist(agentToolAllowlist)

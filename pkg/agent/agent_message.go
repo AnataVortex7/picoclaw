@@ -10,6 +10,7 @@ import (
 	"github.com/sipeed/picoclaw/pkg/bus"
 	"github.com/sipeed/picoclaw/pkg/constants"
 	"github.com/sipeed/picoclaw/pkg/logger"
+	"github.com/sipeed/picoclaw/pkg/persona"
 	"github.com/sipeed/picoclaw/pkg/routing"
 	"github.com/sipeed/picoclaw/pkg/session"
 	"github.com/sipeed/picoclaw/pkg/utils"
@@ -140,6 +141,14 @@ func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage)
 			"session_key": msg.SessionKey,
 		},
 	)
+
+	// Persona feature: learn the owner's own words (only with consent, only on
+	// the channels the owner listed). Never affects the turn itself.
+	if msg.Channel != "system" {
+		if eng := persona.Get(); eng != nil {
+			eng.RecordOwnerInput(msg.Channel, msg.Content)
+		}
+	}
 
 	// Route system messages to processSystemMessage
 	if msg.Channel == "system" {
