@@ -61,9 +61,6 @@ func NewAgentRegistry(
 		}
 	}
 
-	registry.addPersonaAgent(cfg, provider)
-	registry.addPersonaAdminTool()
-
 	return registry
 }
 

@@ -319,12 +319,6 @@ type AgentConfig struct {
 	Model     *AgentModelConfig `json:"model,omitempty"`
 	Skills    []string          `json:"skills,omitempty"`
 	Subagents *SubagentsConfig  `json:"subagents,omitempty"`
-
-	// Code-only fields (never read from or written to config.json). They are
-	// used by the persona feature to force a tool allowlist, no MCP and
-	// specific limits regardless of what AGENT.md says.
-	ForcedToolAllowlist []string `json:"-"`
-	ForceNoMCP          bool     `json:"-"`
 }
 
 type SubagentsConfig struct {

@@ -34,7 +34,6 @@ import (
 	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/identity"
 	"github.com/sipeed/picoclaw/pkg/logger"
-	"github.com/sipeed/picoclaw/pkg/persona"
 	"github.com/sipeed/picoclaw/pkg/utils"
 )
 
@@ -54,7 +53,6 @@ type WhatsAppNativeChannel struct {
 	storePath    string
 	client       *whatsmeow.Client
 	container    *sqlstore.Container
-	personaTr    *personaTransport
 	mu           sync.Mutex
 	runCtx       context.Context
 	runCancel    context.CancelFunc
@@ -232,7 +230,6 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 	}
 
 	startOK = true
-	c.registerPersonaTransport()
 	c.SetRunning(true)
 	logger.InfoC("whatsapp", "WhatsApp native channel connected")
 	return nil
@@ -249,7 +246,6 @@ func (c *WhatsAppNativeChannel) Stop(ctx context.Context) error {
 	c.reconnectMu.Lock()
 	c.stopping.Store(true)
 	c.reconnectMu.Unlock()
-	c.unregisterPersonaTransport()
 
 	if c.runCancel != nil {
 		c.runCancel()
@@ -373,33 +369,15 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 	if evt.Message == nil {
 		return
 	}
-	if evt.Info.IsFromMe && persona.IsBotSent(evt.Info.ID) {
-		return // echo of a message this bot sent (text or media): never re-process it
-	}
-	// Status updates, broadcast lists, newsletters and bots are never handled.
-	if isIgnoredChat(evt.Info.Chat) {
-		return
-	}
-	// Optional owner switch (/persona set ignore_groups on): drop group chats entirely.
-	if evt.Info.IsGroup && persona.IgnoreGroups() {
-		return
-	}
 	senderID := evt.Info.Sender.String()
 	chatID := evt.Info.Chat.String()
 	content := evt.Message.GetConversation()
 	if content == "" && evt.Message.ExtendedTextMessage != nil {
 		content = evt.Message.ExtendedTextMessage.GetText()
 	}
-	attachment := extractWAMedia(evt.Message)
-	if content == "" && attachment != nil {
-		content = attachment.caption
-	}
 	content = utils.SanitizeMessageContent(content)
 
-	// Persona feature: observe the owner's own messages (never consumes the event).
-	c.personaObserveOwn(evt, content)
-
-	if content == "" && attachment == nil {
+	if content == "" {
 		return
 	}
 
@@ -431,22 +409,7 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 	}
 
 	if !c.IsAllowedSender(sender) {
-		// Not in allow_from: dropped exactly as before unless the persona
-		// feature is enabled (it handles direct text chats only; media from
-		// strangers is never downloaded).
-		c.personaStranger(evt, content, content == "")
 		return
-	}
-
-	// Attachments (images, videos, voice notes, documents) from allowed senders
-	// are downloaded and passed to the agent like on Telegram.
-	if attachment != nil {
-		tag, refs := c.collectInboundMedia(c.runCtx, evt, chatID, attachment)
-		mediaPaths = append(mediaPaths, refs...)
-		if content != "" {
-			content += "\n"
-		}
-		content += tag
 	}
 
 	logger.DebugCF(
@@ -500,11 +463,10 @@ func (c *WhatsAppNativeChannel) Send(ctx context.Context, msg bus.OutboundMessag
 		Conversation: proto.String(msg.Content),
 	}
 
-	id, err := sendWA(ctx, client, to, waMsg)
-	if err != nil {
+	if _, err = client.SendMessage(ctx, to, waMsg); err != nil {
 		return nil, fmt.Errorf("whatsapp send: %w", channels.ErrTemporary)
 	}
-	return []string{id}, nil
+	return nil, nil
 }
 
 // parseJID converts a chat ID (phone number or JID string) to types.JID.
