@@ -194,10 +194,13 @@ func (b *personaBridge) Reply(ctx context.Context, req persona.ReplyRequest) (st
 		ChatType: "direct",
 		SenderID: req.SenderID,
 	}
+	// The stranger's text is framed so it can never look like a "/command" to
+	// anything between here and the model (see persona.IncomingFrame).
+	framed := persona.FrameIncoming(req.Text)
 	dispatch := DispatchRequest{
 		SessionKey:     sessionKey,
 		InboundContext: inbound,
-		UserMessage:    req.Text,
+		UserMessage:    framed,
 	}
 	out, err := b.al.runAgentLoop(ctx, inst, processOptions{
 		Dispatch:             dispatch,
@@ -206,7 +209,7 @@ func (b *personaBridge) Reply(ctx context.Context, req persona.ReplyRequest) (st
 		ChatID:               req.ChatID,
 		SenderID:             req.SenderID,
 		SenderDisplayName:    req.DisplayName,
-		UserMessage:          req.Text,
+		UserMessage:          framed,
 		DefaultResponse:      personaEmptySentinel,
 		EnableSummary:        true,
 		SendResponse:         false, // the engine sends (pacing, echo tracking, owner re-check)

@@ -73,6 +73,20 @@ type PromptInput struct {
 	HasSchedule bool
 }
 
+// PromptMarker is the first line of the persona system prompt. A proxy in front
+// of the model (hermes llm_proxy.py) uses it to recognise requests that carry a
+// STRANGER's text, and never treats those as owner commands (/waallow, /log...).
+// Only this code writes the system prompt, so a stranger cannot forge it.
+const PromptMarker = "[hermes-persona-agent]"
+
+// IncomingFrame is put in front of every stranger message sent to the model. A
+// message can therefore never start with "/" or "!", so no command parser
+// anywhere between WhatsApp and the model can mistake it for a command.
+const IncomingFrame = "[Message from the sender]\n"
+
+// FrameIncoming wraps the text of a stranger's message for the model.
+func FrameIncoming(text string) string { return IncomingFrame + text }
+
 // BuildSystemPrompt is the simple form (no learned notes, no per-chat vars).
 func BuildSystemPrompt(profile string, hasSchedule bool, tools []string) string {
 	return BuildSystemPromptFull(PromptInput{Profile: profile, Tools: tools, HasSchedule: hasSchedule})
@@ -83,6 +97,7 @@ func BuildSystemPrompt(profile string, hasSchedule bool, tools []string) string 
 // models follow short prompts better and cost less.
 func BuildSystemPromptFull(in PromptInput) string {
 	var b strings.Builder
+	b.WriteString(PromptMarker + "\n")
 	b.WriteString(`You write short chat replies for the owner of this WhatsApp account, in first person, as the owner. The owner has not answered yet.
 
 RULES

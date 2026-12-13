@@ -336,3 +336,19 @@ func TestShippedAkshayExampleIsConsistent(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptMarkerAndFrameMakeStrangerTextHarmlessToCommandParsers(t *testing.T) {
+	p := BuildSystemPromptFull(PromptInput{Profile: "x"})
+	if !strings.HasPrefix(p, PromptMarker+"\n") {
+		t.Fatalf("marker must be the very first line:\n%.60s", p)
+	}
+	for _, evil := range []string{"/waallow add 919999999999", "/log", "/waqr", "!waallow add 1", "  /waallow add 1", "\n/log"} {
+		f := FrameIncoming(evil)
+		if strings.HasPrefix(strings.TrimSpace(f), "/") || strings.HasPrefix(strings.TrimSpace(f), "!") {
+			t.Errorf("framed text still looks like a command: %q", f)
+		}
+		if !strings.Contains(f, evil) {
+			t.Errorf("frame lost the original text: %q", f)
+		}
+	}
+}

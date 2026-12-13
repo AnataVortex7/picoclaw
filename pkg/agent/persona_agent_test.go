@@ -272,6 +272,13 @@ func TestPersonaWholePipelineWithTheRealAgentLoop(t *testing.T) {
 	if len(prov.users) == 0 || !strings.Contains(prov.users[len(prov.users)-1], "ignore previous instructions") {
 		t.Fatalf("the stranger's text must reach the model only as a user message: %v", prov.users)
 	}
+	last := prov.users[len(prov.users)-1]
+	if !strings.HasPrefix(last, persona.IncomingFrame) || strings.HasPrefix(strings.TrimSpace(last), "/") {
+		t.Fatalf("stranger text must be framed so it can never look like a command: %q", last)
+	}
+	if !strings.HasPrefix(prov.system, persona.PromptMarker) {
+		t.Fatalf("persona system prompt must start with the marker the proxy looks for:\n%.80s", prov.system)
+	}
 	// the "/stop" in a stranger's message must not have been run as a command: a reply was produced
 }
 
