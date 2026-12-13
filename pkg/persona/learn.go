@@ -79,9 +79,22 @@ func (e *Engine) recordSampleFrom(src, text string) {
 	if lines := readLines(p); len(lines) > maxSamples+100 {
 		_ = writeFileAtomic(p, []byte(strings.Join(lines[len(lines)-maxSamples:], "\n")+"\n"), 0o600)
 	}
-	e.mu.Lock()
-	e.st.SamplesAdded++
-	e.mu.Unlock()
+}
+
+// samplesSince counts collected messages written after t (all when t is zero).
+// Derived from the sample timestamps, so it stays correct across restarts.
+func (e *Engine) samplesSince(t time.Time) int {
+	sampleMu.Lock()
+	lines := readLines(e.samplesPath())
+	sampleMu.Unlock()
+	n := 0
+	for _, l := range lines {
+		var r sampleRec
+		if json.Unmarshal([]byte(l), &r) == nil && r.Text != "" && (t.IsZero() || r.At.After(t)) {
+			n++
+		}
+	}
+	return n
 }
 
 // RecordOwnerInput learns from what the owner types TO THE BOT on an allowed
@@ -261,7 +274,7 @@ func (e *Engine) ApplyProposal() error {
 	}
 	name, path := e.learnTarget()
 	if name == "learned" && len(data) > maxLearnedBytes {
-		cut := string(data[:maxLearnedBytes])
+		cut := cutUTF8(string(data), maxLearnedBytes)
 		if i := strings.LastIndex(cut, "\n"); i > 0 {
 			cut = cut[:i]
 		}

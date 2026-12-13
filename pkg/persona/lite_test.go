@@ -235,6 +235,9 @@ func TestCatchUpAfterMissedNight(t *testing.T) {
 	h := learnHarnessTarget(t, "apply", "learned")
 	h.e.SetDrafter(drafterFunc(func(string, string) (string, error) { return "## Learned style\n- short lines, bgh", nil }))
 	feed(h, 5)
+	h.e.mu.Lock()
+	h.e.st.LastLearnAt = time.Time{} // never learned before
+	h.e.mu.Unlock()
 	h.e.StartDaily() // never ran before -> catch-up 3 minutes after start
 	h.clk.Advance(4 * time.Minute)
 	if ReadLearned(h.dir) == "" {

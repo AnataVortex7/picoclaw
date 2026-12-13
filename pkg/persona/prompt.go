@@ -18,10 +18,7 @@ func ReadProfile(dir string) string {
 	if err != nil {
 		return ""
 	}
-	if len(data) > maxProfileBytes {
-		data = data[:maxProfileBytes]
-	}
-	return strings.TrimSpace(string(data))
+	return strings.TrimSpace(cutUTF8(string(data), maxProfileBytes))
 }
 
 // LearnedPath is the auto-updated, style-only notes file.
@@ -35,10 +32,7 @@ func ReadLearned(dir string) string {
 	if err != nil {
 		return ""
 	}
-	if len(data) > maxLearnedBytes {
-		data = data[:maxLearnedBytes]
-	}
-	return strings.TrimSpace(string(data))
+	return strings.TrimSpace(cutUTF8(string(data), maxLearnedBytes))
 }
 
 // PromptVars are per-chat values substituted into PROFILE.md placeholders.

@@ -73,6 +73,10 @@ type Settings struct {
 	NotifyChannel string `json:"notify_channel"`
 	NotifyChatID  string `json:"notify_chat_id"`
 
+	// Owners allowed to run /persona (entries "channel|sender id"). Empty = every
+	// allowed sender may (they already passed allow_from).
+	Owners []string `json:"owners"`
+
 	// Consent: the owner allows analysing own sent messages to draft PROFILE.md.
 	LearnConsent bool `json:"learn_consent"`
 	// Daily profile update from the owner's messages: "off" | "propose" | "apply".
@@ -142,7 +146,7 @@ func (s *Settings) Normalize() {
 			*v = hi
 		}
 	}
-	clampI(&s.DelaySeconds, 0, 6*3600, d.DelaySeconds)
+	clampI(&s.DelaySeconds, 0, 6*3600, 0) // 0 is allowed (the debounce and typing delay still apply)
 	clampI(&s.JitterPercent, 0, 90, 0)
 	clampI(&s.MaxAgeMinutes, 1, 24*60, d.MaxAgeMinutes)
 	clampI(&s.MaxInputChars, 50, 8000, d.MaxInputChars)
@@ -239,6 +243,7 @@ func (s *Settings) Normalize() {
 	if s.Temperature > 1 {
 		s.Temperature = 1
 	}
+	s.Owners = normalizeNames(s.Owners)
 	s.Fallback = strings.TrimSpace(s.Fallback)
 	s.BlockedWords = cleanPhrases(s.BlockedWords)
 	s.Model = strings.TrimSpace(s.Model)
@@ -323,6 +328,7 @@ type SettingsStore struct {
 	path   string
 	getenv func(string) string
 	cur    Settings
+	loaded bool
 }
 
 // NewSettingsStore reads <dir>/settings.json (defaults -> env -> file).
@@ -344,7 +350,16 @@ func (st *SettingsStore) Reload() error {
 	switch {
 	case err == nil:
 		if jerr := json.Unmarshal(data, &s); jerr != nil {
-			rerr = fmt.Errorf("persona settings.json is invalid, using defaults: %w", jerr)
+			st.mu.RLock()
+			loaded := st.loaded
+			prev := st.cur
+			st.mu.RUnlock()
+			if loaded {
+				// Runtime reload of a broken hand-edit: keep what is running.
+				return fmt.Errorf("persona settings.json is invalid, keeping the current settings: %w", jerr)
+			}
+			_ = prev
+			rerr = fmt.Errorf("persona settings.json is invalid, using safe defaults (feature off): %w", jerr)
 			s = DefaultSettings()
 			applyEnv(&s, st.getenv)
 		}
@@ -354,6 +369,7 @@ func (st *SettingsStore) Reload() error {
 	s.Normalize()
 	st.mu.Lock()
 	st.cur = s
+	st.loaded = true
 	st.mu.Unlock()
 	return rerr
 }
@@ -581,6 +597,12 @@ func (st *SettingsStore) SetField(field, value string) (summary string, reload b
 			return "", false, e
 		}
 		apply = func(s *Settings) { s.IgnoreGroups = v }
+	case "owners":
+		var list []string
+		if !strings.EqualFold(value, "none") && !strings.EqualFold(value, "off") {
+			list = strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ';' || r == '\n' })
+		}
+		apply = func(s *Settings) { s.Owners = list }
 	case "split_marker":
 		v := value
 		apply = func(s *Settings) { s.SplitMarker = v }
@@ -682,4 +704,12 @@ func parseRange(v string) (lo, hi int, err error) {
 		return 0, 0, fmt.Errorf("use seconds like 6-10 (min-max)")
 	}
 	return lo, hi, nil
+}
+
+// cutUTF8 returns at most n bytes of s without splitting a character.
+func cutUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
 }

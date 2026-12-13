@@ -55,8 +55,10 @@ func (r *AgentRegistry) addPersonaAgent(cfg *config.Config, provider providers.L
 	for _, f := range opts.SecretFile {
 		eng.AddSecretFile(f)
 	}
+	eng.SetBuild(config.FormatVersion())
 	s := eng.Settings().Get()
-	if !s.Enabled {
+	if !s.Enabled && !s.LearnConsent {
+		// Learning (daily PROFILE update) needs the model even when replies are off.
 		eng.SetAgentStatus("not running (feature is off)")
 		return
 	}

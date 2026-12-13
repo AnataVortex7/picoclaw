@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -173,5 +175,50 @@ func TestSelfChatDetectionPNAndLID(t *testing.T) {
 	if isSelfJID(types.NewJID("919811122233", types.DefaultUserServer), pn, lid) || isSelfJID(types.JID{}, pn, lid) ||
 		isSelfJID(types.NewJID("919811122233", types.DefaultUserServer), types.JID{}, types.JID{}) {
 		t.Fatal("other chat taken for the self chat")
+	}
+}
+
+func TestRunOrderedKeepsOrderPerChatAndNeverBlocksTheCaller(t *testing.T) {
+	c := &WhatsAppNativeChannel{}
+	var mu sync.Mutex
+	var order []string
+	add := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	// a slow attachment download in chat A must not block the caller (whatsmeow's event loop)
+	returned := make(chan struct{})
+	go func() {
+		c.runOrdered("A", true, func() { close(started); <-release; add("A-photo") })
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runOrdered blocked the caller while the download was running")
+	}
+	<-started
+	// the text that follows the photo in chat A must wait for it; chat B must not
+	done := make(chan struct{})
+	go func() { c.runOrdered("A", false, func() { add("A-text") }); close(done) }()
+	c.runOrdered("B", false, func() { add("B-text") })
+	mu.Lock()
+	gotB := strings.Join(order, ",")
+	mu.Unlock()
+	if gotB != "B-text" {
+		t.Fatalf("chat B was blocked or chat A ran early: %q", gotB)
+	}
+	close(release)
+	<-done
+	c.wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(order, ",") != "B-text,A-photo,A-text" {
+		t.Fatalf("wrong order: %v", order)
+	}
+	c.inboundMu.Lock()
+	defer c.inboundMu.Unlock()
+	if len(c.inboundTails) != 0 {
+		t.Fatalf("tails leaked: %v", c.inboundTails)
 	}
 }

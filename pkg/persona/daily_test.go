@@ -24,14 +24,17 @@ func learnHarnessTarget(t *testing.T, mode, target string) *harness {
 	for i := 0; i < 8; i++ {
 		h.e.RecordOwnerInput("telegram", "old message number "+strings.Repeat("o", i+1))
 	}
+	h.clk.Advance(time.Minute)
 	h.e.mu.Lock()
-	h.e.st.LastLearnMark = h.e.st.SamplesAdded
+	h.e.st.LastLearnAt = h.clk.Now() // everything before this was already learned from
 	h.e.mu.Unlock()
+	h.clk.Advance(time.Minute)
 	return h
 }
 
 func feed(h *harness, n int) {
 	for i := 0; i < n; i++ {
+		h.clk.Advance(time.Second)
 		h.e.RecordOwnerInput("telegram", "bhai udya bhetu "+strings.Repeat("x", i))
 	}
 }
@@ -129,10 +132,7 @@ func TestDailyRejectsSuspiciousDrafts(t *testing.T) {
 func TestDailyTimerRunsOnSchedule(t *testing.T) {
 	h := learnHarness(t, "apply")
 	feed(h, 5)
-	h.e.mu.Lock()
-	h.e.st.LastLearnAt = h.clk.Now() // ran recently: no catch-up, wait for the nightly slot
-	h.e.mu.Unlock()
-	h.e.StartDaily()
+	h.e.StartDaily()              // learnHarness already marks a recent run: no catch-up, wait for the nightly slot
 	h.clk.Advance(12 * time.Hour) // clock starts 10:00 UTC; the run is at 22:30 UTC
 	if ReadProfile(h.dir) != "" {
 		t.Fatal("ran too early")

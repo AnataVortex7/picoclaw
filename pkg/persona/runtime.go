@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -55,6 +56,9 @@ type InitOptions struct {
 // timers survive.
 func Init(opts InitOptions) (*Engine, error) {
 	if cur := Get(); cur != nil && cur.dir == Dir(opts.Workspace) {
+		for _, p := range cur.ReloadFiles() { // pick up hand edits on /reload
+			logger.WarnCF("persona", p, nil)
+		}
 		scanner := cur.scanner
 		for _, j := range opts.SecretJSON {
 			scanner.CollectFromJSON(j)
@@ -107,3 +111,29 @@ func IgnoreGroups() bool {
 	}
 	return false
 }
+
+// Enabled reports whether the persona feature is on.
+func Enabled() bool {
+	if e := Get(); e != nil {
+		return e.settings.Get().Enabled
+	}
+	return false
+}
+
+var features sync.Map // name -> true: capabilities compiled into / active in this build
+
+// NoteFeature records that a capability is present in the running binary
+// (shown by /persona diag, so you can tell which build is actually running).
+func NoteFeature(name string) { features.Store(name, true) }
+
+// Features lists the noted capabilities.
+func Features() []string {
+	var out []string
+	features.Range(func(k, _ any) bool { out = append(out, k.(string)); return true })
+	sort.Strings(out)
+	return out
+}
+
+// TransportConnected reports whether a channel has registered its transport
+// (for WhatsApp: connected and paired).
+func TransportConnected(channel string) bool { return lookupTransport(channel) != nil }

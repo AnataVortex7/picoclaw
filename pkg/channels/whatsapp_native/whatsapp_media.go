@@ -385,3 +385,43 @@ func (c *WhatsAppNativeChannel) SendMedia(ctx context.Context, msg bus.OutboundM
 	}
 	return ids, nil
 }
+
+// inboundTail is the last queued delivery of one chat.
+type inboundTail struct{ done chan struct{} }
+
+// runOrdered delivers one inbound message. Plain text with nothing in flight for
+// the chat runs inline (as before). A message with an attachment runs in the
+// background, and every later message of that chat waits for it, so the agent
+// still sees "photo, then question" in the right order. Other chats never wait.
+func (c *WhatsAppNativeChannel) runOrdered(chatID string, async bool, fn func()) {
+	c.inboundMu.Lock()
+	prev := c.inboundTails[chatID]
+	if prev == nil && !async {
+		c.inboundMu.Unlock()
+		fn()
+		return
+	}
+	if c.inboundTails == nil {
+		c.inboundTails = map[string]*inboundTail{}
+	}
+	cur := &inboundTail{done: make(chan struct{})}
+	c.inboundTails[chatID] = cur
+	c.inboundMu.Unlock()
+
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer func() {
+			close(cur.done)
+			c.inboundMu.Lock()
+			if c.inboundTails[chatID] == cur {
+				delete(c.inboundTails, chatID)
+			}
+			c.inboundMu.Unlock()
+		}()
+		if prev != nil {
+			<-prev.done
+		}
+		fn()
+	}()
+}

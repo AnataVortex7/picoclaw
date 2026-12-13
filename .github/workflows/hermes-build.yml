@@ -1,0 +1,69 @@
+name: hermes-build
+
+# Builds the "hermes" branch with the exact tags the host uses and publishes the
+# binaries as the release "hermes-latest" (overwritten on every push), so the
+# server can download a build that really contains this branch.
+#
+#   https://github.com/<owner>/<repo>/releases/download/hermes-latest/picoclaw-linux-amd64
+#   https://github.com/<owner>/<repo>/releases/download/hermes-latest/picoclaw-linux-arm64
+#
+# Run it by pushing to the hermes branch, or manually: Actions -> hermes-build -> Run workflow.
+
+on:
+  push:
+    branches: [ "hermes" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hermes-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Generate embedded workspace files
+        run: |
+          rm -rf ./cmd/picoclaw/workspace
+          go generate ./...
+
+      - name: Test the new code
+        run: |
+          CGO_ENABLED=0 go test -tags goolm,stdjson,whatsapp_native ./pkg/persona/ ./pkg/commands/ ./pkg/channels/whatsapp_native/
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          SHA=$(git rev-parse --short=8 HEAD)
+          VERSION="hermes-persona-${SHA}"
+          PKG=github.com/sipeed/picoclaw/pkg/config
+          LDFLAGS="-s -w -X ${PKG}.Version=${VERSION} -X ${PKG}.GitCommit=${SHA} -X ${PKG}.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X ${PKG}.GoVersion=$(go env GOVERSION)"
+          mkdir -p dist
+          for ARCH in amd64 arm64; do
+            GOOS=linux GOARCH=$ARCH go build -tags goolm,stdjson,whatsapp_native -ldflags "${LDFLAGS}" -o dist/picoclaw-linux-${ARCH} ./cmd/picoclaw
+          done
+          (cd dist && sha256sum picoclaw-linux-* > SHA256SUMS && cat SHA256SUMS)
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Publish release hermes-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete hermes-latest --cleanup-tag --yes || true
+          gh release create hermes-latest dist/* --target "${GITHUB_SHA}" --prerelease \
+            --title "hermes-latest (${VERSION})" \
+            --notes "Auto-built from branch hermes at ${GITHUB_SHA}. Check it on the server with: /persona diag  (Build: ${VERSION})"

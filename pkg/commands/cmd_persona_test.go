@@ -113,3 +113,82 @@ func TestPersonaCommandFlow(t *testing.T) {
 		t.Fatalf("secret accepted into profile: %s", got)
 	}
 }
+
+func runPersonaCmdAs(t *testing.T, channel, sender, text string) string {
+	t.Helper()
+	var out []string
+	req := Request{Channel: channel, ChatID: "c", SenderID: sender, Text: text, Reply: func(s string) error { out = append(out, s); return nil }}
+	if err := handlePersona(context.Background(), req, &Runtime{}); err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestPersonaCommandsAreOwnerOnlyOnceOwnersAreSet(t *testing.T) {
+	if _, err := persona.Init(persona.InitOptions{Workspace: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { persona.SetForTest(nil) })
+	// no owners yet: any allowed sender can use it (they already passed allow_from)
+	if got := runPersonaCmdAs(t, "telegram", "111", "/persona status"); !strings.Contains(got, "Persona:") {
+		t.Fatalf("%s", got)
+	}
+	if got := runPersonaCmdAs(t, "telegram", "111", "/persona owner me"); !strings.Contains(got, "now an owner") {
+		t.Fatalf("%s", got)
+	}
+	// family member who is merely allowed is now refused, on every subcommand
+	for _, cmd := range []string{"/persona status", "/persona off", "/persona exclude add 9876543210", "/persona profile set ROLE: hack the planet please now",
+		"/persona owner me", "/persona learn daily on"} {
+		if got := runPersonaCmdAs(t, "telegram", "222", cmd); !strings.Contains(got, "Only the owner") {
+			t.Fatalf("%q was not refused: %s", cmd, got)
+		}
+	}
+	if persona.Get().Settings().Get().Enabled {
+		t.Fatal("a non-owner changed the state")
+	}
+	// the same id on another channel is not the owner either
+	if got := runPersonaCmdAs(t, "whatsapp", "111", "/persona status"); !strings.Contains(got, "Only the owner") {
+		t.Fatalf("%s", got)
+	}
+	if got := runPersonaCmdAs(t, "telegram", "111", "/persona owner list"); !strings.Contains(got, "telegram|111") {
+		t.Fatalf("%s", got)
+	}
+	if got := runPersonaCmdAs(t, "telegram", "111", "/persona owner off"); !strings.Contains(got, "removed") {
+		t.Fatalf("%s", got)
+	}
+	if got := runPersonaCmdAs(t, "telegram", "222", "/persona status"); !strings.Contains(got, "Persona:") {
+		t.Fatalf("%s", got)
+	}
+}
+
+// The command must be reachable through the REAL executor (not just by calling
+// the handler): "/persona", Telegram's "/persona@bot", "!persona", and the
+// Hermes commands must keep passing through to the proxy.
+func TestPersonaIsRoutedByTheRealExecutor(t *testing.T) {
+	if _, err := persona.Init(persona.InitOptions{Workspace: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	persona.NoteFeature("test-feature")
+	t.Cleanup(func() { persona.SetForTest(nil) })
+	ex := NewExecutor(NewRegistry(BuiltinDefinitions()), &Runtime{})
+	for _, text := range []string{"/persona status", "/persona@my_bot status", "!persona status", "/PERSONA status"} {
+		var out []string
+		res := ex.Execute(context.Background(), Request{Channel: "telegram", ChatID: "1", SenderID: "1", Text: text,
+			Reply: func(s string) error { out = append(out, s); return nil }})
+		if res.Outcome != OutcomeHandled || res.Command != "persona" || len(out) == 0 || !strings.Contains(out[0], "Persona:") {
+			t.Fatalf("%q -> %+v %v", text, res, out)
+		}
+	}
+	var out []string
+	res := ex.Execute(context.Background(), Request{Channel: "whatsapp", ChatID: "1", SenderID: "1", Text: "/persona diag",
+		Reply: func(s string) error { out = append(out, s); return nil }})
+	if res.Outcome != OutcomeHandled || !strings.Contains(strings.Join(out, ""), "Features in this build: test-feature") ||
+		!strings.Contains(strings.Join(out, ""), "writable: yes") {
+		t.Fatalf("diag: %+v %v", res, out)
+	}
+	for _, name := range []string{"/log", "/waqr", "/waallow add 9876543210"} {
+		if r := ex.Execute(context.Background(), Request{Text: name}); r.Outcome != OutcomePassthrough {
+			t.Fatalf("hermes command %q must keep passing through, got %+v", name, r)
+		}
+	}
+}

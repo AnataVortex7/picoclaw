@@ -81,6 +81,7 @@ const (
 	DecNotDirect   Decision = "not_direct"
 	DecFromMe      Decision = "from_me"
 	DecSelf        Decision = "self_chat"
+	DecFlood       Decision = "flood_dropped"
 	DecMediaIgnore Decision = "media_ignored"
 	DecDuplicate   Decision = "duplicate"
 	DecEmpty       Decision = "empty"
@@ -121,7 +122,15 @@ type stateFile struct {
 	SamplesAdded  int                  `json:"samples_added"` // total own messages collected
 	LastLearnAt   time.Time            `json:"last_learn_at"`
 	LastLearnMark int                  `json:"last_learn_mark"` // SamplesAdded at the last learn run
+	BotSent       map[string]time.Time `json:"bot_sent"`        // recent ids of messages the bot sent (echo recognition across restarts)
 }
+
+const (
+	// Bounds against floods: one sender can queue at most this many messages
+	// per wait, and at most this many different chats can wait at once.
+	maxBatchMsgs    = 30
+	maxPendingChats = 50
+)
 
 // Deps wires the engine.
 type Deps struct {
@@ -152,18 +161,20 @@ type Engine struct {
 	sleep     func(ctx context.Context, d time.Duration)
 	limits    *Limits
 
-	mu          sync.Mutex
-	responder   Responder
-	drafter     Drafter
-	dailyTimer  Timer
-	curVars     PromptVars
-	catchUpDone bool
-	agentStatus string
-	agentProbe  func() bool
-	pending     map[string]*batch
-	st          stateFile
-	botSent     map[string]time.Time
-	lastSend    time.Time
+	mu            sync.Mutex
+	responder     Responder
+	drafter       Drafter
+	dailyTimer    Timer
+	curVars       PromptVars
+	catchUpDone   bool
+	lastAgentWarn time.Time
+	build         string
+	agentStatus   string
+	agentProbe    func() bool
+	pending       map[string]*batch
+	st            stateFile
+	botSent       map[string]time.Time
+	lastSend      time.Time
 
 	sendMu sync.Mutex
 }
@@ -216,6 +227,9 @@ func NewEngine(d Deps) *Engine {
 	}
 	if e.st.MediaNotified == nil {
 		e.st.MediaNotified = map[string]time.Time{}
+	}
+	for id, t := range e.st.BotSent {
+		e.botSent[id] = t
 	}
 	e.limits = NewLimits(d.Clock, e.st.Replies)
 	return e
@@ -305,6 +319,10 @@ func (e *Engine) pruneStateLocked() {
 		if now.Sub(t) > time.Hour {
 			delete(e.botSent, id)
 		}
+	}
+	e.st.BotSent = make(map[string]time.Time, len(e.botSent))
+	for id, t := range e.botSent {
+		e.st.BotSent[id] = t
 	}
 }
 
@@ -470,6 +488,10 @@ func (e *Engine) HandleStranger(in Incoming) Decision {
 	}
 	m := pendingMsg{ID: in.Message, Text: text, Media: in.IsMedia && text == "", At: at}
 	b := e.findPendingLocked(key, aliases)
+	if (b == nil && len(e.pending) >= maxPendingChats) || (b != nil && len(b.Msgs) >= maxBatchMsgs) {
+		logger.WarnCF("persona", "flood guard: message dropped", map[string]any{"chat": mask(key), "waiting_chats": len(e.pending)})
+		return DecFlood
+	}
 	if b == nil {
 		b = &batch{
 			Key: key, Aliases: aliases, Channel: in.Channel, ChatID: in.ChatID, SenderID: in.SenderID,
@@ -648,6 +670,33 @@ func (e *Engine) process(ctx context.Context, b *batch) {
 	if tr != nil {
 		r = tr
 	}
+	e.mu.Lock()
+	probe := e.agentProbe
+	e.mu.Unlock()
+	if probe != nil && !probe() {
+		// ON but the restricted agent could not start (e.g. unknown model name):
+		// say so once an hour instead of failing every reply.
+		e.mu.Lock()
+		warn := e.clock.Now().Sub(e.lastAgentWarn) > time.Hour
+		if warn {
+			e.lastAgentWarn = e.clock.Now()
+		}
+		status := e.agentStatus
+		e.mu.Unlock()
+		logger.ErrorCF("persona", "persona is ON but its agent is not running; reply dropped", map[string]any{"status": status})
+		if warn {
+			e.notifyOwner(ctx, s, "Persona is ON but cannot reply: agent not running ("+status+"). Fix with /persona set model <name> or /persona off.")
+		}
+		return
+	}
+	if tr == nil {
+		// The channel is not connected yet (e.g. right after a restart): try again
+		// shortly instead of losing the reply. Gives up after max_age_minutes.
+		if e.requeue(b, 20*time.Second, s) {
+			logger.InfoCF("persona", "channel not ready, retrying shortly", lg)
+		}
+		return
+	}
 	if e.exclude.Contains(b.SenderID, r) {
 		return
 	}
@@ -668,6 +717,9 @@ func (e *Engine) process(ctx context.Context, b *batch) {
 	// "typing..." starts now, while the reply is being prepared (never instant).
 	if tr != nil {
 		_ = tr.SendTyping(ctx, b.ChatID, true)
+		// Whatever happens next (guard drop, error, owner replied), never leave
+		// "typing..." hanging in the stranger's chat.
+		defer func() { _ = tr.SendTyping(context.Background(), b.ChatID, false) }()
 	}
 	var texts []string
 	for _, m := range b.Msgs {
@@ -689,9 +741,13 @@ func (e *Engine) process(ctx context.Context, b *batch) {
 			return
 		}
 		vars = e.buildVars(b)
+		incoming := strings.Join(texts, "\n")
+		if rs := []rune(incoming); len(rs) > s.MaxInputChars*4 { // keep the newest part
+			incoming = string(rs[len(rs)-s.MaxInputChars*4:])
+		}
 		out, err := resp.Reply(ctx, ReplyRequest{
 			Channel: b.Channel, ChatID: b.ChatID, SenderKey: b.Key, SenderID: b.SenderID,
-			DisplayName: b.Name, Text: strings.Join(texts, "\n"), Settings: s, Vars: vars,
+			DisplayName: b.Name, Text: incoming, Settings: s, Vars: vars,
 		})
 		if err != nil {
 			opened := e.limits.RecordFailure(s)
@@ -1037,4 +1093,118 @@ func (e *Engine) LearnNow(ctx context.Context) (string, error) {
 	d := e.drafter
 	e.mu.Unlock()
 	return e.Learn(ctx, d)
+}
+
+// AgentStatus returns the last known state of the restricted agent.
+func (e *Engine) AgentStatus() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.agentStatus
+}
+
+// ReloadFiles re-reads settings.json and exclude.json (after hand edits).
+// Broken files keep the current values.
+func (e *Engine) ReloadFiles() []string {
+	var problems []string
+	if err := e.settings.Reload(); err != nil {
+		problems = append(problems, err.Error())
+	}
+	if err := e.exclude.Reload(); err != nil {
+		problems = append(problems, "exclude.json: "+err.Error())
+	}
+	return problems
+}
+
+// IsOwner reports whether a command sender may manage the feature.
+// With no owners configured every (already allowed) sender may.
+func (e *Engine) IsOwner(channel, senderID string) bool {
+	owners := e.settings.Get().Owners
+	if len(owners) == 0 {
+		return true
+	}
+	return containsStr(owners, ownerKey(channel, senderID))
+}
+
+func ownerKey(channel, senderID string) string {
+	return strings.ToLower(strings.TrimSpace(channel) + "|" + strings.TrimSpace(senderID))
+}
+
+func containsStr(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// AddOwner registers channel|sender as an owner.
+func (e *Engine) AddOwner(channel, senderID string) error {
+	if strings.TrimSpace(senderID) == "" {
+		return fmt.Errorf("cannot identify you on this channel")
+	}
+	k := ownerKey(channel, senderID)
+	return e.settings.Update(func(s *Settings) {
+		if !containsStr(s.Owners, k) {
+			s.Owners = append(s.Owners, k)
+		}
+	})
+}
+
+// RemoveOwner removes an owner entry (exact "channel|id").
+func (e *Engine) RemoveOwner(entry string) error {
+	entry = strings.ToLower(strings.TrimSpace(entry))
+	return e.settings.Update(func(s *Settings) {
+		var out []string
+		for _, o := range s.Owners {
+			if o != entry {
+				out = append(out, o)
+			}
+		}
+		s.Owners = out
+	})
+}
+
+// SetBuild records the version string of the running binary.
+func (e *Engine) SetBuild(b string) {
+	e.mu.Lock()
+	e.build = b
+	e.mu.Unlock()
+}
+
+// Diag is a self-check the owner can run from chat: which build runs, whether
+// the folder is writable, whether the agent and WhatsApp are up.
+func (e *Engine) Diag() string {
+	s := e.settings.Get()
+	e.mu.Lock()
+	build, as := e.build, e.agentStatus
+	e.mu.Unlock()
+	yn := func(b bool) string {
+		if b {
+			return "yes"
+		}
+		return "NO"
+	}
+	var b strings.Builder
+	b.WriteString("Persona diagnostics\n")
+	fmt.Fprintf(&b, "Build: %s\n", orDefault(build, "unknown"))
+	fmt.Fprintf(&b, "Features in this build: %s\n", orDefault(strings.Join(Features(), ", "), "(none noted)"))
+	probe := filepath.Join(e.dir, ".write-test")
+	werr := os.WriteFile(probe, []byte("ok"), 0o600)
+	_ = os.Remove(probe)
+	fmt.Fprintf(&b, "Folder: %s (writable: %s)\n", e.dir, yn(werr == nil))
+	fmt.Fprintf(&b, "Feature enabled: %s | persona agent: %s\n", yn(s.Enabled), orDefault(as, "(not built yet)"))
+	fmt.Fprintf(&b, "WhatsApp connected to the persona: %s\n", yn(TransportConnected("whatsapp")))
+	nums, lids := e.exclude.List()
+	fmt.Fprintf(&b, "PROFILE.md: %d bytes | learned notes: %d bytes | excluded: %d | samples: %d\n",
+		len(ReadProfile(e.dir)), len(ReadLearned(e.dir)), len(nums)+len(lids), e.SampleCount())
+	fmt.Fprintf(&b, "Owner lock: %s\n", yn(len(s.Owners) > 0))
+	if !s.Enabled {
+		b.WriteString("Hint: it is OFF. Turn on with /persona on\n")
+	}
+	if s.Enabled && ReadProfile(e.dir) == "" {
+		b.WriteString("Hint: PROFILE.md is empty. Paste it with /persona profile set <text>\n")
+	}
+	b.WriteString("Hint: replies go only to people who are NOT in allow_from (an empty allow_from = everyone is allowed = persona never triggers).")
+	return b.String()
 }

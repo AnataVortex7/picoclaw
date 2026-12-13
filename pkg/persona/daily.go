@@ -58,9 +58,10 @@ func (e *Engine) DailyRun(ctx context.Context) string {
 		return "disabled"
 	}
 	e.mu.Lock()
-	added, mark := e.st.SamplesAdded, e.st.LastLearnMark
+	lastAt := e.st.LastLearnAt
 	e.mu.Unlock()
-	fresh := added - mark
+	startedAt := e.clock.Now()
+	fresh := e.samplesSince(lastAt)
 	if fresh < s.LearnMinNew {
 		logger.InfoCF("persona", "daily learn skipped: not enough new messages", map[string]any{"new": fresh})
 		return "skipped"
@@ -71,8 +72,7 @@ func (e *Engine) DailyRun(ctx context.Context) string {
 		return "error"
 	}
 	e.mu.Lock()
-	e.st.LastLearnAt = e.clock.Now()
-	e.st.LastLearnMark = added
+	e.st.LastLearnAt = startedAt // messages written while the model was thinking count for tomorrow
 	e.persistStateLocked()
 	e.mu.Unlock()
 
@@ -136,7 +136,7 @@ func (e *Engine) notifyLearn(ctx context.Context, s Settings, text string) {
 func (e *Engine) LearnStatus() string {
 	s := e.settings.Get()
 	e.mu.Lock()
-	last, added, mark := e.st.LastLearnAt, e.st.SamplesAdded, e.st.LastLearnMark
+	last := e.st.LastLearnAt
 	e.mu.Unlock()
 	var b strings.Builder
 	fmt.Fprintf(&b, "Learning: %v, daily mode: %s at %02d:00 (UTC%+d:%02d)\n", s.LearnConsent, s.LearnDaily,
@@ -147,7 +147,7 @@ func (e *Engine) LearnStatus() string {
 		b.WriteString("Updates: PROFILE.learned.md style notes only; your hand-written PROFILE.md is never rewritten\n")
 	}
 	fmt.Fprintf(&b, "Learned from: my WhatsApp messages + my messages to the bot on: %s\n", strings.Join(s.LearnChannels, ", "))
-	fmt.Fprintf(&b, "Samples stored: %d (new since last update: %d, need %d)\n", e.SampleCount(), added-mark, s.LearnMinNew)
+	fmt.Fprintf(&b, "Samples stored: %d (new since last update: %d, need %d)\n", e.SampleCount(), e.samplesSince(last), s.LearnMinNew)
 	if !last.IsZero() {
 		fmt.Fprintf(&b, "Last update: %s\n", last.UTC().Format("2006-01-02 15:04 UTC"))
 	}

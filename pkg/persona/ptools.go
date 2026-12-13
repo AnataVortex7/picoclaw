@@ -158,11 +158,24 @@ func (AdminTool) Execute(_ context.Context, args map[string]any) *tools.ToolResu
 	numbers, _ := args["numbers"].(string)
 	text, _ := args["text"].(string)
 	hours, _ := args["hours"].(float64)
-	out, err := e.AdminAction(strings.ToLower(action), numbers, text, hours)
+	action = strings.ToLower(action)
+	// The tool cannot tell WHO is talking to the agent. With an owner lock active
+	// (other people are allowed to chat with the agent) it may only read; changes
+	// must go through /persona, which checks the sender.
+	if len(e.settings.Get().Owners) > 0 && !adminReadOnly[action] {
+		return tools.ErrorResult("the owner lock is on: changing persona settings is only possible with the /persona command from an owner account")
+	}
+	out, err := e.AdminAction(action, numbers, text, hours)
 	if err != nil {
 		return tools.ErrorResult(err.Error())
 	}
 	return tools.NewToolResult(out)
+}
+
+// adminReadOnly are the persona_admin actions that never change anything.
+var adminReadOnly = map[string]bool{
+	"status": true, "show": true, "exclude_list": true, "profile_show": true,
+	"schedule_show": true, "mode_list": true, "note_show": true, "learned_show": true,
 }
 
 // AdminAction is the shared implementation behind the persona_admin tool and

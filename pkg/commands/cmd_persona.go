@@ -10,7 +10,8 @@ import (
 	"github.com/sipeed/picoclaw/pkg/persona"
 )
 
-const personaUsage = `/persona status | on | off | show
+const personaUsage = `/persona status | on | off | show | reload | diag
+/persona owner me|list|remove <entry>|off   (who may use /persona; empty = every allowed sender)
 /persona set <field> <value>   (delay, debounce 6-10, reply_delay 5-15, pause_hours, model, tools, media, ignore_groups on|off, fallback, roman_only, ...)
 /persona exclude add|remove|list <numbers>   (many numbers ok; 10 digits get 91 added)
 /persona pause <number> <hours>   |   /persona resume <number>
@@ -40,6 +41,9 @@ func handlePersona(ctx context.Context, req Request, rt *Runtime) error {
 	if eng == nil {
 		return req.Reply("Persona feature is not available in this build/context.")
 	}
+	if !eng.IsOwner(req.Channel, req.SenderID) {
+		return req.Reply("Only the owner can use /persona.")
+	}
 	rest := strings.TrimSpace(req.Text)
 	if i := strings.IndexAny(rest, " \t\n"); i >= 0 {
 		rest = strings.TrimSpace(rest[i:])
@@ -56,7 +60,11 @@ func handlePersona(ctx context.Context, req Request, rt *Runtime) error {
 		if err := rt.ReloadConfig(); err != nil {
 			return "\n(Reload failed: " + err.Error() + " - restart the bot to apply.)"
 		}
-		return "\n(Applied.)"
+		out := "\n(Applied.)"
+		if st := eng.AgentStatus(); st != "" {
+			out += "\nPersona agent: " + st
+		}
+		return out
 	}
 	reply := func(s string, err error) error {
 		if err != nil {
@@ -70,6 +78,8 @@ func handlePersona(ctx context.Context, req Request, rt *Runtime) error {
 		return req.Reply(personaUsage)
 	case "status":
 		return req.Reply(eng.Status())
+	case "diag", "selftest", "version":
+		return req.Reply(eng.Diag())
 	case "show":
 		return req.Reply(eng.ShowSettings())
 	case "on":
@@ -77,10 +87,40 @@ func handlePersona(ctx context.Context, req Request, rt *Runtime) error {
 		if err != nil {
 			return req.Reply("Error: " + err.Error())
 		}
-		if !eng.AgentRunning() {
-			out += reload()
-		}
+		// Always rebuild: model/tools may have changed while it was off.
+		out += reload()
 		return req.Reply(out)
+	case "reload":
+		msg := "Settings and exclude list re-read."
+		if probs := eng.ReloadFiles(); len(probs) > 0 {
+			msg = "Problem (kept the current values):\n" + strings.Join(probs, "\n")
+		}
+		if eng.Settings().Get().Enabled {
+			msg += reload()
+		}
+		return req.Reply(msg)
+	case "owner":
+		act, arg := splitFirst(args)
+		switch strings.ToLower(act) {
+		case "me", "add":
+			if err := eng.AddOwner(req.Channel, req.SenderID); err != nil {
+				return req.Reply("Error: " + err.Error())
+			}
+			return req.Reply("You are now an owner. Only owners can use /persona from now on.\nOwners: " +
+				strings.Join(eng.Settings().Get().Owners, ", "))
+		case "list", "":
+			o := eng.Settings().Get().Owners
+			if len(o) == 0 {
+				return req.Reply("No owners set: every allowed sender can use /persona. Lock it with /persona owner me")
+			}
+			return req.Reply("Owners: " + strings.Join(o, ", "))
+		case "remove", "rm":
+			return reply("Removed.", eng.RemoveOwner(arg))
+		case "off":
+			_, _, err := eng.Settings().SetField("owners", "none")
+			return reply("Owner lock removed: every allowed sender can use /persona.", err)
+		}
+		return req.Reply("Usage: /persona owner me|list|remove <entry>|off")
 	case "off":
 		return reply(eng.AdminAction("off", "", "", 0))
 	case "set":

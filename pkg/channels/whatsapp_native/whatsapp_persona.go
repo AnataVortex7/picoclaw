@@ -14,6 +14,8 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/sipeed/picoclaw/pkg/bus"
+	"github.com/sipeed/picoclaw/pkg/identity"
 	"github.com/sipeed/picoclaw/pkg/persona"
 )
 
@@ -129,7 +131,17 @@ func (c *WhatsAppNativeChannel) isSelfChat(chat types.JID) bool {
 	if cl == nil || cl.Store == nil || cl.Store.ID == nil {
 		return false
 	}
-	return isSelfJID(chat, *cl.Store.ID, cl.Store.LID)
+	if isSelfJID(chat, *cl.Store.ID, cl.Store.LID) {
+		return true
+	}
+	// The self-chat can arrive in LID form while the device store has no LID
+	// recorded: map it back to a phone number before deciding it is someone else.
+	if chat.Server == types.HiddenUserServer && cl.Store.LIDs != nil {
+		if pn, err := cl.Store.LIDs.GetPNForLID(context.Background(), chat); err == nil && !pn.IsEmpty() {
+			return pn.User == cl.Store.ID.User
+		}
+	}
+	return false
 }
 
 // personaObserveOwn tells the persona engine about a message sent by the
@@ -184,4 +196,45 @@ func isMediaMessage(evt *events.Message) bool {
 	return m.ImageMessage != nil || m.VideoMessage != nil || m.AudioMessage != nil ||
 		m.DocumentMessage != nil || m.StickerMessage != nil || m.ContactMessage != nil ||
 		m.LocationMessage != nil
+}
+
+// resolver returns the phone-number <-> LID mapper (a test can override it).
+func (c *WhatsAppNativeChannel) resolver() persona.Resolver {
+	if c.lidResolver != nil {
+		return c.lidResolver
+	}
+	return &personaTransport{c: c}
+}
+
+// allowedSender is IsAllowedSender, but a person who is listed in allow_from
+// under their phone number is also recognised when WhatsApp delivers them as a
+// LID (and the other way round). Without this a contact you allowed could be
+// treated as a stranger and get an AI reply. It returns the SenderInfo form that
+// matched, which must be the one passed on (BaseChannel checks allow_from again).
+func (c *WhatsAppNativeChannel) allowedSender(sender bus.SenderInfo, jid types.JID) (bus.SenderInfo, bool) {
+	if c.IsAllowedSender(sender) {
+		return sender, true
+	}
+	r := c.resolver()
+	var alt types.JID
+	switch jid.Server {
+	case types.HiddenUserServer:
+		if pn, ok := r.PNForLID(jid.User); ok {
+			alt = types.NewJID(pn, types.DefaultUserServer)
+		}
+	case types.DefaultUserServer:
+		if lid, ok := r.LIDForPN(jid.User); ok {
+			alt = types.NewJID(lid, types.HiddenUserServer)
+		}
+	}
+	if alt.IsEmpty() {
+		return sender, false
+	}
+	alt2 := sender
+	alt2.PlatformID = alt.String()
+	alt2.CanonicalID = identity.BuildCanonicalID("whatsapp", alt.String())
+	if c.IsAllowedSender(alt2) {
+		return alt2, true
+	}
+	return sender, false
 }

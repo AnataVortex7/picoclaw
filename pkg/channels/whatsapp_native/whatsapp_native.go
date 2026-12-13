@@ -55,6 +55,9 @@ type WhatsAppNativeChannel struct {
 	client       *whatsmeow.Client
 	container    *sqlstore.Container
 	personaTr    *personaTransport
+	inboundMu    sync.Mutex
+	inboundTails map[string]*inboundTail
+	lidResolver  persona.Resolver // optional override (tests)
 	mu           sync.Mutex
 	runCtx       context.Context
 	runCancel    context.CancelFunc
@@ -233,6 +236,9 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 
 	startOK = true
 	c.registerPersonaTransport()
+	persona.NoteFeature("whatsapp-media")
+	persona.NoteFeature("whatsapp-persona-hooks")
+	logger.InfoCF("whatsapp", "WhatsApp channel up: media receive/send + persona hooks active", nil)
 	c.SetRunning(true)
 	logger.InfoC("whatsapp", "WhatsApp native channel connected")
 	return nil
@@ -399,11 +405,17 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 	// Persona feature: observe the owner's own messages (never consumes the event).
 	c.personaObserveOwn(evt, content)
 
-	if content == "" && attachment == nil {
+	// With the persona on, what the owner types to other people from the phone is
+	// a conversation with them, never an instruction to the agent. (Otherwise,
+	// if the owner's own number is in allow_from, replying to a stranger would
+	// make the full agent answer that stranger.) The self-chat is unaffected.
+	if evt.Info.IsFromMe && persona.Enabled() && !c.isSelfChat(evt.Info.Chat) {
 		return
 	}
 
-	var mediaPaths []string
+	if content == "" && attachment == nil {
+		return
+	}
 
 	metadata := make(map[string]string)
 	metadata["message_id"] = evt.Info.ID
@@ -430,41 +442,51 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 		DisplayName: evt.Info.PushName,
 	}
 
-	if !c.IsAllowedSender(sender) {
-		// Not in allow_from: dropped exactly as before unless the persona
+	allowed, ok := c.allowedSender(sender, evt.Info.Sender)
+	if !ok {
+		// Not in allow_from (in any of its phone/LID forms): dropped exactly as before unless the persona
 		// feature is enabled (it handles direct text chats only; media from
 		// strangers is never downloaded).
 		c.personaStranger(evt, content, content == "")
 		return
 	}
 
+	sender = allowed // the form that matched allow_from (BaseChannel re-checks it)
+
 	// Attachments (images, videos, voice notes, documents) from allowed senders
-	// are downloaded and passed to the agent like on Telegram.
-	if attachment != nil {
-		tag, refs := c.collectInboundMedia(c.runCtx, evt, chatID, attachment)
-		mediaPaths = append(mediaPaths, refs...)
-		if content != "" {
-			content += "\n"
+	// are downloaded and passed to the agent like on Telegram. The download runs
+	// OFF whatsmeow's single event loop (a slow download must not stall every
+	// other incoming event) while messages of the same chat stay in order.
+	body := content
+	deliver := func() {
+		var mediaPaths []string
+		if attachment != nil {
+			tag, refs := c.collectInboundMedia(c.runCtx, evt, chatID, attachment)
+			mediaPaths = append(mediaPaths, refs...)
+			if body != "" {
+				body += "\n"
+			}
+			body += tag
 		}
-		content += tag
+
+		logger.DebugCF(
+			"whatsapp",
+			"WhatsApp message received",
+			map[string]any{"sender_id": senderID, "content_preview": utils.Truncate(body, 50)},
+		)
+
+		inboundCtx := bus.InboundContext{
+			Channel:   "whatsapp",
+			ChatID:    chatID,
+			SenderID:  senderID,
+			MessageID: messageID,
+			ChatType:  peerKind,
+			Raw:       metadata,
+		}
+
+		c.HandleInboundContext(c.runCtx, chatID, body, mediaPaths, inboundCtx, sender)
 	}
-
-	logger.DebugCF(
-		"whatsapp",
-		"WhatsApp message received",
-		map[string]any{"sender_id": senderID, "content_preview": utils.Truncate(content, 50)},
-	)
-
-	inboundCtx := bus.InboundContext{
-		Channel:   "whatsapp",
-		ChatID:    chatID,
-		SenderID:  senderID,
-		MessageID: messageID,
-		ChatType:  peerKind,
-		Raw:       metadata,
-	}
-
-	c.HandleInboundContext(c.runCtx, chatID, content, mediaPaths, inboundCtx, sender)
+	c.runOrdered(chatID, attachment != nil, deliver)
 }
 
 func (c *WhatsAppNativeChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]string, error) {

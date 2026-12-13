@@ -169,3 +169,16 @@ func (e *ExcludeList) Contains(jid string, r Resolver) bool {
 	}
 	return false
 }
+
+// Reload re-reads exclude.json after a hand edit. A broken file keeps the
+// current list and returns the error.
+func (e *ExcludeList) Reload() error {
+	fresh, err := LoadExclude(filepath.Dir(e.path))
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.numbers, e.lids = fresh.numbers, fresh.lids
+	e.mu.Unlock()
+	return nil
+}

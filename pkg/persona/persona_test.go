@@ -14,16 +14,17 @@ import (
 // ---- fakes -----------------------------------------------------------------
 
 type fakeTransport struct {
-	mu      sync.Mutex
-	sent    []string
-	ids     []string
-	chats   []string
-	n       int
-	failing bool
-	pn2lid  map[string]string
-	lid2pn  map[string]string
-	onSend  func(id string)
-	log     []string // ordered events: typing_on, llm, send
+	mu                  sync.Mutex
+	sent                []string
+	ids                 []string
+	chats               []string
+	n                   int
+	failing             bool
+	pn2lid              map[string]string
+	lid2pn              map[string]string
+	onSend              func(id string)
+	log                 []string // ordered events: typing_on, llm, send
+	typingOn, typingOff int
 }
 
 func (f *fakeTransport) PNForLID(l string) (string, bool) { v, ok := f.lid2pn[l]; return v, ok }
@@ -54,6 +55,9 @@ func (f *fakeTransport) SendTyping(_ context.Context, _ string, on bool) error {
 	defer f.mu.Unlock()
 	if on {
 		f.log = append(f.log, "typing_on")
+		f.typingOn++
+	} else {
+		f.typingOff++
 	}
 	return nil
 }

@@ -1,5 +1,7 @@
 # Persona: auto-reply as the owner (WhatsApp)
 
+> Deploying? Read [persona-deploy.md](persona-deploy.md) first: it shows how to check that the new build is really running (`/persona diag`).
+
 Strangers who message the owner's linked WhatsApp account get a short reply
 **written as the owner** from a separate, restricted, cheap agent - but only if
 the owner has not answered that chat within a delay (default 4 minutes).
@@ -248,6 +250,23 @@ in Roman letters.
 
 `schedule.md` can be plain text, e.g. `Mon-Fri 10:00-17:00 in college (slow replies). Free after 19:00.`
 
+## Who may use `/persona` (owner lock)
+
+By default every sender in `allow_from` can run `/persona` (they are already trusted
+with the full agent). If other people are in `allow_from` (family...), lock it:
+`/persona owner me` (run it from your own account). After that only owners can use
+`/persona` (`/persona owner list | remove <entry> | off`). While the lock is on, the
+agent's `persona_admin` tool can only read (status, lists, profile); changes need the
+command, because the tool cannot tell who is talking to the agent. An owner is a
+`channel|sender id` pair, so your Telegram id does not make your WhatsApp an owner.
+
+## Editing files by hand / reloading
+
+`settings.json` and `exclude.json` are re-read by `/persona reload` and by the
+bot's normal `/reload`. A typo in the JSON never switches the feature off: the
+running values are kept and the problem is reported. `PROFILE.md`, `schedule.md`,
+`PROFILE.learned.md` are read on every reply, so edits apply immediately.
+
 ## Safety design
 
 * **Tools are enforced in code** (default: none). The persona agent's allowlist is
@@ -263,6 +282,17 @@ in Roman letters.
 * **Fixed system prompt**, built in code from `PROFILE.md`; no identity, paths,
   OS or session details are added. Sessions are isolated per sender.
 * **Messages from strangers are never parsed as commands.**
+* **Your own phone messages to other people never reach the agent** while the
+  persona is on (the self-chat still does). Otherwise, with your own number in
+  `allow_from`, answering a stranger yourself would make the full agent reply to them.
+* **Floods are bounded:** at most 30 messages per sender per wait, 50 chats waiting
+  at once, and at most 4 x `max_input_chars` of text goes to the model.
+* **A reply is never lost to a restart:** if WhatsApp is not connected yet when a
+  pending reply is due, it is retried every 20 s (until `max_age_minutes`).
+* **"typing..." is always switched off,** also when a reply is dropped by a guard.
+* **If the persona agent cannot start** (for example the model name is not in
+  `model_list`), nothing is sent, you get one notice per hour, and
+  `/persona status` shows the reason.
 * **Secrets:** values of credential-like keys in the config and environment are
   collected at start; any reply containing one (or a key-like string such as
   `sk-...`, `AIza...`, a Telegram bot token) is blocked and you are told.
@@ -286,6 +316,10 @@ in Roman letters.
 * The persona never claims to be human: when asked directly whether it is a bot it
   says you will reply personally. `disclosure_text` is off by default (your choice).
 * Counters survive restarts, but the circuit breaker state does not.
+* The persona directory (including stranger chat sessions and `samples.jsonl`) is
+  inside the workspace, so it is part of workspace backups.
+* With an empty `allow_from` everybody counts as "allowed", so nobody is a stranger
+  and the persona never triggers. List the people who may use the full agent.
 * Web pages fetched by the persona can contain hostile text; the prompt treats
   page content as data, but a cheap model can still be fooled. Remove `web_fetch`
   from `tools` if you want zero exposure.

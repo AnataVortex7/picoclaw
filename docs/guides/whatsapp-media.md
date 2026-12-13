@@ -13,6 +13,9 @@ The native WhatsApp channel handles attachments like the Telegram channel does.
 | document (PDF, DOCX, XLSX, ...) | the file with its original name, `[file: name]` |
 | sticker | `[sticker]` only (not downloaded) |
 
+* Downloads run in the background, off WhatsApp's single event loop, so a big
+  video never delays other incoming messages. Messages of the same chat are still
+  delivered in order (photo first, then the question about it).
 * Files are streamed to disk (no full-file buffer in RAM). Limit: 25 MB per file;
   bigger ones are reported to the agent as `[image: could not be downloaded: ...]`.
 * Attachments from senders that are NOT in `allow_from` are never downloaded.

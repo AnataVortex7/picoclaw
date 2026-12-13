@@ -32,7 +32,7 @@ func LooksLikeSecret(text string) bool {
 	return false
 }
 
-var secretKeyName = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|auth)`)
+var secretKeyName = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|passwd|credential|private[_-]?key|authorization|auth[_-]?(token|key|secret))`)
 
 // SecretScanner blocks replies that contain configured secret values.
 type SecretScanner struct {
