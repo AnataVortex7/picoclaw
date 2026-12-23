@@ -1,5 +1,11 @@
-.env
+# Do NOT exclude LICENSE or .github — scripts/copydir.go uses them as repo-root anchors
+# during `go generate`, which runs inside `make build` in the Dockerfile.
 .git
-__pycache__/
-*.pyc
-*.zip
+.gitignore
+build/
+.picoclaw/
+config/
+.env
+.env.example
+*.md
+assets/
