@@ -34,7 +34,6 @@ import (
 	"github.com/sipeed/picoclaw/pkg/config"
 	"github.com/sipeed/picoclaw/pkg/identity"
 	"github.com/sipeed/picoclaw/pkg/logger"
-	"github.com/sipeed/picoclaw/pkg/persona"
 	"github.com/sipeed/picoclaw/pkg/utils"
 )
 
@@ -54,10 +53,10 @@ type WhatsAppNativeChannel struct {
 	storePath    string
 	client       *whatsmeow.Client
 	container    *sqlstore.Container
-	personaTr    *personaTransport
+	botSent      botSentTracker
 	inboundMu    sync.Mutex
 	inboundTails map[string]*inboundTail
-	lidResolver  persona.Resolver // optional override (tests)
+	lidResolver  lidMapper // optional override (tests)
 	mu           sync.Mutex
 	runCtx       context.Context
 	runCancel    context.CancelFunc
@@ -235,10 +234,7 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 	}
 
 	startOK = true
-	c.registerPersonaTransport()
-	persona.NoteFeature("whatsapp-media")
-	persona.NoteFeature("whatsapp-persona-hooks")
-	logger.InfoCF("whatsapp", "WhatsApp channel up: media receive/send + persona hooks active", nil)
+	logger.InfoCF("whatsapp", "WhatsApp channel up: media receive/send active", nil)
 	c.SetRunning(true)
 	logger.InfoC("whatsapp", "WhatsApp native channel connected")
 	return nil
@@ -255,7 +251,6 @@ func (c *WhatsAppNativeChannel) Stop(ctx context.Context) error {
 	c.reconnectMu.Lock()
 	c.stopping.Store(true)
 	c.reconnectMu.Unlock()
-	c.unregisterPersonaTransport()
 
 	if c.runCancel != nil {
 		c.runCancel()
@@ -379,19 +374,15 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 	if evt.Message == nil {
 		return
 	}
-	if evt.Info.IsFromMe && persona.IsBotSent(evt.Info.ID) {
+	if evt.Info.IsFromMe && c.botSent.has(evt.Info.ID) {
 		return // echo of a message this bot sent (text or media): never re-process it
 	}
 	// Status updates, broadcast lists, newsletters and bots are never handled.
 	if isIgnoredChat(evt.Info.Chat) {
 		return
 	}
-	// Optional owner switch (/persona set ignore_groups on): drop group chats entirely.
-	if evt.Info.IsGroup && persona.IgnoreGroups() {
-		return
-	}
-	senderID := evt.Info.Sender.String()
-	chatID := evt.Info.Chat.String()
+	senderID := evt.Info.Sender.ToNonAD().String()
+	chatID := evt.Info.Chat.ToNonAD().String()
 	content := evt.Message.GetConversation()
 	if content == "" && evt.Message.ExtendedTextMessage != nil {
 		content = evt.Message.ExtendedTextMessage.GetText()
@@ -401,17 +392,6 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 		content = attachment.caption
 	}
 	content = utils.SanitizeMessageContent(content)
-
-	// Persona feature: observe the owner's own messages (never consumes the event).
-	c.personaObserveOwn(evt, content)
-
-	// With the persona on, what the owner types to other people from the phone is
-	// a conversation with them, never an instruction to the agent. (Otherwise,
-	// if the owner's own number is in allow_from, replying to a stranger would
-	// make the full agent answer that stranger.) The self-chat is unaffected.
-	if evt.Info.IsFromMe && persona.Enabled() && !c.isSelfChat(evt.Info.Chat) {
-		return
-	}
 
 	if content == "" && attachment == nil {
 		return
@@ -442,12 +422,14 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 		DisplayName: evt.Info.PushName,
 	}
 
-	allowed, ok := c.allowedSender(sender, evt.Info.Sender)
+	allowed, ok := c.allowedSender(sender, evt.Info.Sender, evt.Info.SenderAlt)
 	if !ok {
-		// Not in allow_from (in any of its phone/LID forms): dropped exactly as before unless the persona
-		// feature is enabled (it handles direct text chats only; media from
-		// strangers is never downloaded).
-		c.personaStranger(evt, content, content == "")
+		// Not in allow_from (in any of its phone/LID/non-AD forms): drop message and never download media.
+		logger.WarnCF("whatsapp", "WhatsApp message dropped (sender not in allow_from)", map[string]any{
+			"sender":     senderID,
+			"sender_alt": evt.Info.SenderAlt.ToNonAD().String(),
+			"chat":       chatID,
+		})
 		return
 	}
 
@@ -522,7 +504,7 @@ func (c *WhatsAppNativeChannel) Send(ctx context.Context, msg bus.OutboundMessag
 		Conversation: proto.String(msg.Content),
 	}
 
-	id, err := sendWA(ctx, client, to, waMsg)
+	id, err := c.sendWA(ctx, client, to, waMsg)
 	if err != nil {
 		return nil, fmt.Errorf("whatsapp send: %w", channels.ErrTemporary)
 	}

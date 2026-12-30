@@ -19,8 +19,6 @@ The native WhatsApp channel handles attachments like the Telegram channel does.
 * Files are streamed to disk (no full-file buffer in RAM). Limit: 25 MB per file;
   bigger ones are reported to the agent as `[image: could not be downloaded: ...]`.
 * Attachments from senders that are NOT in `allow_from` are never downloaded.
-  (With the persona feature on, a stranger's photo only gets the optional one-time
-  "text only" line.)
 
 ## Outgoing
 

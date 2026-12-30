@@ -42,14 +42,14 @@ jobs:
 
       - name: Test the new code
         run: |
-          CGO_ENABLED=0 go test -tags goolm,stdjson,whatsapp_native ./pkg/persona/ ./pkg/commands/ ./pkg/channels/whatsapp_native/
+          CGO_ENABLED=0 go test -tags goolm,stdjson,whatsapp_native ./pkg/commands/ ./pkg/channels/whatsapp_native/ ./pkg/agent/
 
       - name: Build
         env:
           CGO_ENABLED: "0"
         run: |
           SHA=$(git rev-parse --short=8 HEAD)
-          VERSION="hermes-persona-${SHA}"
+          VERSION="hermes-${SHA}"
           PKG=github.com/sipeed/picoclaw/pkg/config
           LDFLAGS="-s -w -X ${PKG}.Version=${VERSION} -X ${PKG}.GitCommit=${SHA} -X ${PKG}.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X ${PKG}.GoVersion=$(go env GOVERSION)"
           mkdir -p dist
@@ -66,4 +66,4 @@ jobs:
           gh release delete hermes-latest --cleanup-tag --yes || true
           gh release create hermes-latest dist/* --target "${GITHUB_SHA}" --prerelease \
             --title "hermes-latest (${VERSION})" \
-            --notes "Auto-built from branch hermes at ${GITHUB_SHA}. Check it on the server with: /persona diag  (Build: ${VERSION})"
+            --notes "Auto-built from branch hermes at ${GITHUB_SHA}. (Build: ${VERSION})"

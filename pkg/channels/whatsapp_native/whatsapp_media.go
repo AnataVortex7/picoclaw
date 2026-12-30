@@ -23,7 +23,6 @@ import (
 	"github.com/sipeed/picoclaw/pkg/channels"
 	"github.com/sipeed/picoclaw/pkg/logger"
 	"github.com/sipeed/picoclaw/pkg/media"
-	"github.com/sipeed/picoclaw/pkg/persona"
 )
 
 const (
@@ -202,9 +201,9 @@ func (c *WhatsAppNativeChannel) collectInboundMedia(ctx context.Context, evt *ev
 // sendWA sends one message with a pre-generated id that is registered as "sent
 // by the bot" BEFORE sending, so its echo (an IsFromMe event) is never taken
 // for something the owner typed.
-func sendWA(ctx context.Context, client *whatsmeow.Client, to types.JID, msg *waE2E.Message) (string, error) {
+func (c *WhatsAppNativeChannel) sendWA(ctx context.Context, client *whatsmeow.Client, to types.JID, msg *waE2E.Message) (string, error) {
 	id := string(client.GenerateMessageID())
-	persona.MarkBotSent(id)
+	c.botSent.mark(id)
 	_, err := client.SendMessage(ctx, to, msg, whatsmeow.SendRequestExtra{ID: types.MessageID(id)})
 	return id, err
 }
@@ -335,7 +334,7 @@ func (c *WhatsAppNativeChannel) SendMedia(ctx context.Context, msg bus.OutboundM
 		}
 		if st.Size() > maxOutboundMediaBytes {
 			logger.WarnCF("whatsapp", "media too large to send", map[string]any{"bytes": st.Size()})
-			id, _ := sendWA(ctx, client, to, &waE2E.Message{Conversation: proto.String(
+			id, _ := c.sendWA(ctx, client, to, &waE2E.Message{Conversation: proto.String(
 				fmt.Sprintf("(File too large to send: %d MB, limit %d MB)", st.Size()>>20, maxOutboundMediaBytes>>20))})
 			if id != "" {
 				ids = append(ids, id)
@@ -369,13 +368,13 @@ func (c *WhatsAppNativeChannel) SendMedia(ctx context.Context, msg bus.OutboundM
 		}
 		caption := part.Caption
 		wm := buildMediaMessage(kind, up, mt, name, caption)
-		id, serr := sendWA(ctx, client, to, wm)
+		id, serr := c.sendWA(ctx, client, to, wm)
 		if serr != nil {
 			return ids, fmt.Errorf("whatsapp send media: %w", channels.ErrTemporary)
 		}
 		ids = append(ids, id)
 		if kind == "audio" && strings.TrimSpace(caption) != "" { // audio has no caption field
-			if tid, terr := sendWA(ctx, client, to, &waE2E.Message{Conversation: proto.String(caption)}); terr == nil {
+			if tid, terr := c.sendWA(ctx, client, to, &waE2E.Message{Conversation: proto.String(caption)}); terr == nil {
 				ids = append(ids, tid)
 			}
 		}
