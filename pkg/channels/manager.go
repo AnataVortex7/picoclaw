@@ -1889,20 +1889,36 @@ func (m *Manager) Reload(ctx context.Context, cfg *config.Config) error {
 
 	deferFuncs := make([]func(), 0, len(removed)+len(added))
 	for _, name := range removed {
-		// Stop all channels
+		// Stop removed/restarted channels and capture their old worker BEFORE
+		// `added` creates replacement channels/workers under the same name.
+		// Calling UnregisterChannel(name) later would close and delete the NEW worker!
 		channel := m.channels[name]
-		logger.InfoCF("channels", "Stopping channel", map[string]any{
-			"channel": name,
-		})
-		if err := channel.Stop(ctx); err != nil {
-			logger.ErrorCF("channels", "Error stopping channel", map[string]any{
+		oldWorker := m.workers[name]
+		if channel != nil {
+			logger.InfoCF("channels", "Stopping channel", map[string]any{
 				"channel": name,
-				"error":   err.Error(),
+			})
+			if err := channel.Stop(ctx); err != nil {
+				logger.ErrorCF("channels", "Error stopping channel", map[string]any{
+					"channel": name,
+					"error":   err.Error(),
+				})
+			}
+			if m.mux != nil {
+				m.unregisterChannelHTTPHandler(name, channel)
+			}
+		}
+		delete(m.workers, name)
+		delete(m.channels, name)
+		if oldWorker != nil {
+			w := oldWorker
+			deferFuncs = append(deferFuncs, func() {
+				close(w.queue)
+				<-w.done
+				close(w.mediaQueue)
+				<-w.mediaDone
 			})
 		}
-		deferFuncs = append(deferFuncs, func() {
-			m.UnregisterChannel(name)
-		})
 	}
 	dispatchCtx, cancel := context.WithCancel(ctx)
 	m.dispatchTask = &asyncTask{cancel: cancel}

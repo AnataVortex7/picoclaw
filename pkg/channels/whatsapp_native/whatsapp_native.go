@@ -115,6 +115,8 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 		_ = db.Close()
 		return fmt.Errorf("enable foreign keys: %w", err)
 	}
+	_, _ = db.ExecContext(ctx, "PRAGMA busy_timeout = 5000")
+	_, _ = db.ExecContext(ctx, "PRAGMA journal_mode = WAL")
 
 	waLevel := strings.ToUpper(strings.TrimSpace(os.Getenv("WHATSAPP_LOG_LEVEL")))
 	if waLevel == "" {
