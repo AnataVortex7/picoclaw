@@ -300,6 +300,13 @@ func (c *WhatsAppNativeChannel) eventHandler(evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
 		c.handleIncoming(v)
+	case *events.UndecryptableMessage:
+		logger.WarnCF("whatsapp", "WhatsApp undecryptable message (retry requested by whatsmeow)", map[string]any{
+			"chat":   v.Info.Chat.ToNonAD().String(),
+			"sender": v.Info.Sender.ToNonAD().String(),
+		})
+	case *events.LoggedOut:
+		logger.WarnCF("whatsapp", "WhatsApp logged out", map[string]any{"reason": v.Reason.String()})
 	case *events.Disconnected:
 		logger.InfoCF("whatsapp", "WhatsApp disconnected, will attempt reconnection", nil)
 		c.reconnectMu.Lock()
@@ -370,24 +377,69 @@ func (c *WhatsAppNativeChannel) reconnectWithBackoff() {
 	}
 }
 
+// unwrapWAMessage peels off WhatsApp container wrappers (DeviceSentMessage,
+// EphemeralMessage, ViewOnceMessage/V2, DocumentWithCaptionMessage) so
+// self-chat, disappearing-message, and captioned media payloads are not
+// silently dropped as empty.
+func unwrapWAMessage(m *waE2E.Message) *waE2E.Message {
+	for i := 0; i < 6 && m != nil; i++ {
+		switch {
+		case m.GetDeviceSentMessage().GetMessage() != nil:
+			m = m.GetDeviceSentMessage().GetMessage()
+		case m.GetEphemeralMessage().GetMessage() != nil:
+			m = m.GetEphemeralMessage().GetMessage()
+		case m.GetViewOnceMessage().GetMessage() != nil:
+			m = m.GetViewOnceMessage().GetMessage()
+		case m.GetViewOnceMessageV2().GetMessage() != nil:
+			m = m.GetViewOnceMessageV2().GetMessage()
+		case m.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			m = m.GetDocumentWithCaptionMessage().GetMessage()
+		default:
+			return m
+		}
+	}
+	return m
+}
+
 func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 	if evt.Message == nil {
 		return
 	}
-	if evt.Info.IsFromMe && c.botSent.has(evt.Info.ID) {
-		return // echo of a message this bot sent (text or media): never re-process it
+	if evt.Info.IsFromMe {
+		if c.botSent.has(evt.Info.ID) {
+			return // echo of a message this bot sent (text or media): never re-process it
+		}
+		// Only process IsFromMe messages in the owner's own "Message Yourself" chat;
+		// never auto-reply into other people's chats when the owner sends a message from their phone.
+		c.mu.Lock()
+		cl := c.client
+		c.mu.Unlock()
+		if cl != nil && cl.Store != nil {
+			var selfPN, selfLID types.JID
+			if cl.Store.ID != nil {
+				selfPN = cl.Store.ID.ToNonAD()
+			}
+			selfLID = cl.Store.LID.ToNonAD()
+			if !isSelfJID(evt.Info.Chat, selfPN, selfLID) {
+				return
+			}
+		}
 	}
 	// Status updates, broadcast lists, newsletters and bots are never handled.
 	if isIgnoredChat(evt.Info.Chat) {
 		return
 	}
+	msg := unwrapWAMessage(evt.Message)
+	if msg == nil {
+		return
+	}
 	senderID := evt.Info.Sender.ToNonAD().String()
 	chatID := evt.Info.Chat.ToNonAD().String()
-	content := evt.Message.GetConversation()
-	if content == "" && evt.Message.ExtendedTextMessage != nil {
-		content = evt.Message.ExtendedTextMessage.GetText()
+	content := msg.GetConversation()
+	if content == "" && msg.ExtendedTextMessage != nil {
+		content = msg.ExtendedTextMessage.GetText()
 	}
-	attachment := extractWAMedia(evt.Message)
+	attachment := extractWAMedia(msg)
 	if content == "" && attachment != nil {
 		content = attachment.caption
 	}
@@ -451,10 +503,10 @@ func (c *WhatsAppNativeChannel) handleIncoming(evt *events.Message) {
 			body += tag
 		}
 
-		logger.DebugCF(
+		logger.WarnCF(
 			"whatsapp",
 			"WhatsApp message received",
-			map[string]any{"sender_id": senderID, "content_preview": utils.Truncate(body, 50)},
+			map[string]any{"sender_id": senderID, "chat_id": chatID, "is_from_me": evt.Info.IsFromMe, "has_media": attachment != nil},
 		)
 
 		inboundCtx := bus.InboundContext{
@@ -506,6 +558,7 @@ func (c *WhatsAppNativeChannel) Send(ctx context.Context, msg bus.OutboundMessag
 
 	id, err := c.sendWA(ctx, client, to, waMsg)
 	if err != nil {
+		logger.WarnCF("whatsapp", "WhatsApp send failed", map[string]any{"chat": msg.ChatID, "error": err.Error()})
 		return nil, fmt.Errorf("whatsapp send: %w", channels.ErrTemporary)
 	}
 	return []string{id}, nil
