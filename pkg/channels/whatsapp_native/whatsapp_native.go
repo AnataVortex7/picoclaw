@@ -10,6 +10,7 @@ package whatsapp
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,26 +45,67 @@ const (
 	reconnectInitial    = 5 * time.Second
 	reconnectMax        = 5 * time.Minute
 	reconnectMultiplier = 2.0
+
+	// Tighter whatsmeow websocket keepalive settings to detect half-open
+	// ("zombie") connections quickly instead of stalling for minutes.
+	waKeepAliveIntervalMin      = 15 * time.Second
+	waKeepAliveIntervalMax      = 25 * time.Second
+	waKeepAliveResponseDeadline = 10 * time.Second
+	waKeepAliveMaxFailTime      = 45 * time.Second
+
+	// Consecutive KeepAliveTimeout events before forcing Disconnect() + Connect().
+	keepAliveTimeoutThreshold = 2
+
+	// Periodic health-check watchdog settings.
+	healthCheckInterval       = 1 * time.Minute
+	defaultHealthIdleTimeout  = 8 * time.Minute
+	healthProbeTimeout        = 15 * time.Second
+	forceDisconnectPauseDelay = 500 * time.Millisecond
 )
+
+var keepAliveConfigOnce sync.Once
+
+func configureWhatsMeowKeepAlive() {
+	keepAliveConfigOnce.Do(func() {
+		whatsmeow.KeepAliveIntervalMin = waKeepAliveIntervalMin
+		whatsmeow.KeepAliveIntervalMax = waKeepAliveIntervalMax
+		whatsmeow.KeepAliveResponseDeadline = waKeepAliveResponseDeadline
+		whatsmeow.KeepAliveMaxFailTime = waKeepAliveMaxFailTime
+	})
+}
+
+func parseHealthIdleTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("WHATSAPP_HEALTH_IDLE_TIMEOUT"))
+	if raw == "" {
+		return defaultHealthIdleTimeout
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < time.Minute {
+		return defaultHealthIdleTimeout
+	}
+	return d
+}
 
 // WhatsAppNativeChannel implements the WhatsApp channel using whatsmeow (in-process, no external bridge).
 type WhatsAppNativeChannel struct {
 	*channels.BaseChannel
-	config       *config.WhatsAppSettings
-	storePath    string
-	client       *whatsmeow.Client
-	container    *sqlstore.Container
-	botSent      botSentTracker
-	inboundMu    sync.Mutex
-	inboundTails map[string]*inboundTail
-	lidResolver  lidMapper // optional override (tests)
-	mu           sync.Mutex
-	runCtx       context.Context
-	runCancel    context.CancelFunc
-	reconnectMu  sync.Mutex
-	reconnecting bool
-	stopping     atomic.Bool    // set once Stop begins; prevents new wg.Add calls
-	wg           sync.WaitGroup // tracks background goroutines (QR handler, reconnect)
+	config            *config.WhatsAppSettings
+	storePath         string
+	client            *whatsmeow.Client
+	container         *sqlstore.Container
+	botSent           botSentTracker
+	inboundMu         sync.Mutex
+	inboundTails      map[string]*inboundTail
+	lidResolver       lidMapper // optional override (tests)
+	mu                sync.Mutex
+	runCtx            context.Context
+	runCancel         context.CancelFunc
+	reconnectMu       sync.Mutex
+	reconnecting      bool
+	stopping          atomic.Bool    // set once Stop begins; prevents new wg.Add calls
+	wg                sync.WaitGroup // tracks background goroutines (QR handler, reconnect, health check)
+	lastActivity      atomic.Int64   // unix nanos of last server/system event or successful send
+	healthIdleTimeout time.Duration
 }
 
 // NewWhatsAppNativeChannel creates a WhatsApp channel that uses whatsmeow for connection.
@@ -80,15 +122,30 @@ func NewWhatsAppNativeChannel(
 		storePath = "whatsapp"
 	}
 	c := &WhatsAppNativeChannel{
-		BaseChannel: base,
-		config:      cfg,
-		storePath:   storePath,
+		BaseChannel:       base,
+		config:            cfg,
+		storePath:         storePath,
+		healthIdleTimeout: parseHealthIdleTimeout(),
 	}
 	return c, nil
 }
 
+func (c *WhatsAppNativeChannel) touchActivity() {
+	c.lastActivity.Store(time.Now().UnixNano())
+}
+
+func (c *WhatsAppNativeChannel) lastActivityTime() time.Time {
+	ns := c.lastActivity.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
 func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 	logger.InfoCF("whatsapp", "Starting WhatsApp native channel (whatsmeow)", map[string]any{"store": c.storePath})
+
+	configureWhatsMeowKeepAlive()
 
 	// Reset lifecycle state from any previous Stop() so a restarted channel
 	// behaves correctly.  Use reconnectMu to be consistent with eventHandler
@@ -142,11 +199,15 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 	setWhatsAppClientVersion(ctx)
 
 	client := whatsmeow.NewClient(deviceStore, waLogger)
+	// Disable whatsmeow's internal auto-reconnect so it does not race with
+	// reconnectWithBackoff() and trigger "websocket is already connected".
+	client.EnableAutoReconnect = false
 
 	// Create runCtx/runCancel BEFORE registering event handler and starting
 	// goroutines so that Stop() can cancel them at any time, including during
 	// the QR-login flow.
 	c.runCtx, c.runCancel = context.WithCancel(ctx)
+	c.touchActivity()
 
 	client.AddEventHandler(c.eventHandler)
 
@@ -235,6 +296,9 @@ func (c *WhatsAppNativeChannel) Start(ctx context.Context) error {
 		}
 	}
 
+	c.touchActivity()
+	c.startHealthCheckLoop()
+
 	startOK = true
 	logger.InfoCF("whatsapp", "WhatsApp channel up: media receive/send active", nil)
 	c.SetRunning(true)
@@ -269,8 +333,8 @@ func (c *WhatsAppNativeChannel) Stop(ctx context.Context) error {
 		client.Disconnect()
 	}
 
-	// Wait for background goroutines (QR handler, reconnect) to finish in a
-	// context-aware way so Stop can be bounded by ctx.
+	// Wait for background goroutines (QR handler, reconnect, health check) to
+	// finish in a context-aware way so Stop can be bounded by ctx.
 	done := make(chan struct{})
 	go func() {
 		c.wg.Wait()
@@ -298,11 +362,123 @@ func (c *WhatsAppNativeChannel) Stop(ctx context.Context) error {
 	return nil
 }
 
+func (c *WhatsAppNativeChannel) startHealthCheckLoop() {
+	c.reconnectMu.Lock()
+	if c.stopping.Load() {
+		c.reconnectMu.Unlock()
+		return
+	}
+	c.wg.Add(1)
+	c.reconnectMu.Unlock()
+
+	go func() {
+		defer c.wg.Done()
+		c.healthCheckLoop()
+	}()
+}
+
+func (c *WhatsAppNativeChannel) healthCheckLoop() {
+	ticker := time.NewTicker(healthCheckInterval)
+	defer ticker.Stop()
+
+	idleLimit := c.healthIdleTimeout
+	if idleLimit <= 0 {
+		idleLimit = defaultHealthIdleTimeout
+	}
+
+	for {
+		select {
+		case <-c.runCtx.Done():
+			return
+		case <-ticker.C:
+			c.checkConnectionHealth(idleLimit)
+		}
+	}
+}
+
+func (c *WhatsAppNativeChannel) checkConnectionHealth(idleLimit time.Duration) {
+	c.reconnectMu.Lock()
+	busy := c.reconnecting || c.stopping.Load()
+	c.reconnectMu.Unlock()
+	if busy {
+		return
+	}
+
+	c.mu.Lock()
+	client := c.client
+	c.mu.Unlock()
+	if client == nil || client.Store == nil || client.Store.ID == nil {
+		return
+	}
+
+	if !client.IsConnected() || !client.IsLoggedIn() {
+		logger.WarnCF("whatsapp", "WhatsApp health check: connection not active, forcing reconnect", map[string]any{
+			"connected": client.IsConnected(),
+			"logged_in": client.IsLoggedIn(),
+		})
+		c.triggerReconnect(true, "health_disconnected")
+		return
+	}
+
+	lastAct := c.lastActivityTime()
+	if lastAct.IsZero() {
+		c.touchActivity()
+		return
+	}
+
+	idle := time.Since(lastAct)
+	if idle < idleLimit {
+		return
+	}
+
+	// No inbound or system events for idleLimit: probe presence with a short
+	// timeout, and refresh the connection to clear any half-open zombie socket.
+	probeCtx, cancel := context.WithTimeout(c.runCtx, healthProbeTimeout)
+	err := client.SendPresence(probeCtx, types.PresenceAvailable)
+	cancel()
+	if err != nil && !errors.Is(err, whatsmeow.ErrNoPushName) {
+		logger.WarnCF("whatsapp", "WhatsApp health probe failed, forcing reconnect", map[string]any{
+			"idle":  idle.Round(time.Second).String(),
+			"error": err.Error(),
+		})
+		c.triggerReconnect(true, "health_probe_failed")
+		return
+	}
+
+	logger.InfoCF("whatsapp", "WhatsApp health check: idle threshold reached with no events, refreshing connection", map[string]any{
+		"idle": idle.Round(time.Second).String(),
+	})
+	c.triggerReconnect(true, "health_idle_refresh")
+}
+
 func (c *WhatsAppNativeChannel) eventHandler(evt any) {
 	switch v := evt.(type) {
+	case *events.Connected:
+		c.touchActivity()
+		logger.InfoC("whatsapp", "WhatsApp connected")
+	case *events.KeepAliveRestored:
+		c.touchActivity()
+		logger.InfoC("whatsapp", "WhatsApp keepalive restored")
+	case *events.KeepAliveTimeout:
+		logger.WarnCF("whatsapp", "WhatsApp keepalive timeout", map[string]any{
+			"error_count":  v.ErrorCount,
+			"last_success": v.LastSuccess.Format(time.RFC3339),
+		})
+		if v.ErrorCount >= keepAliveTimeoutThreshold {
+			c.triggerReconnect(true, "keepalive_timeout")
+		}
+	case *events.StreamError:
+		logger.WarnCF("whatsapp", "WhatsApp stream error, forcing reconnect", map[string]any{
+			"code": v.Code,
+		})
+		c.triggerReconnect(true, "stream_error")
+	case *events.StreamReplaced:
+		logger.WarnC("whatsapp", "WhatsApp stream replaced by another session")
 	case *events.Message:
+		c.touchActivity()
 		c.handleIncoming(v)
 	case *events.UndecryptableMessage:
+		c.touchActivity()
 		logger.WarnCF("whatsapp", "WhatsApp undecryptable message (retry requested by whatsmeow)", map[string]any{
 			"chat":   v.Info.Chat.ToNonAD().String(),
 			"sender": v.Info.Sender.ToNonAD().String(),
@@ -311,29 +487,34 @@ func (c *WhatsAppNativeChannel) eventHandler(evt any) {
 		logger.WarnCF("whatsapp", "WhatsApp logged out", map[string]any{"reason": v.Reason.String()})
 	case *events.Disconnected:
 		logger.InfoCF("whatsapp", "WhatsApp disconnected, will attempt reconnection", nil)
-		c.reconnectMu.Lock()
-		if c.reconnecting {
-			c.reconnectMu.Unlock()
-			return
-		}
-		// Check stopping while holding the lock so the check and wg.Add
-		// are atomic with respect to Stop() setting the flag + calling
-		// wg.Wait(). This prevents the TOCTOU race.
-		if c.stopping.Load() {
-			c.reconnectMu.Unlock()
-			return
-		}
-		c.reconnecting = true
-		c.wg.Add(1)
-		c.reconnectMu.Unlock()
-		go func() {
-			defer c.wg.Done()
-			c.reconnectWithBackoff()
-		}()
+		c.triggerReconnect(false, "disconnected")
+	default:
+		// Any other server/system event (receipts, presence, history sync, etc.)
+		// proves the websocket is still delivering frames from WhatsApp.
+		c.touchActivity()
 	}
 }
 
-func (c *WhatsAppNativeChannel) reconnectWithBackoff() {
+func (c *WhatsAppNativeChannel) triggerReconnect(force bool, reason string) {
+	c.reconnectMu.Lock()
+	if c.reconnecting || c.stopping.Load() {
+		c.reconnectMu.Unlock()
+		return
+	}
+	// Check stopping while holding the lock so the check and wg.Add
+	// are atomic with respect to Stop() setting the flag + calling
+	// wg.Wait(). This prevents the TOCTOU race.
+	c.reconnecting = true
+	c.wg.Add(1)
+	c.reconnectMu.Unlock()
+
+	go func() {
+		defer c.wg.Done()
+		c.reconnectWithBackoff(force, reason)
+	}()
+}
+
+func (c *WhatsAppNativeChannel) reconnectWithBackoff(force bool, reason string) {
 	defer func() {
 		c.reconnectMu.Lock()
 		c.reconnecting = false
@@ -341,6 +522,8 @@ func (c *WhatsAppNativeChannel) reconnectWithBackoff() {
 	}()
 
 	backoff := reconnectInitial
+	forceDisconnect := force
+
 	for {
 		select {
 		case <-c.runCtx.Done():
@@ -355,14 +538,49 @@ func (c *WhatsAppNativeChannel) reconnectWithBackoff() {
 			return
 		}
 
-		logger.InfoCF("whatsapp", "WhatsApp reconnecting", map[string]any{"backoff": backoff.String()})
+		if forceDisconnect || client.IsConnected() {
+			if !forceDisconnect && client.IsConnected() && client.IsLoggedIn() {
+				c.touchActivity()
+				logger.InfoCF("whatsapp", "WhatsApp already connected and logged in, skipping reconnect", map[string]any{"reason": reason})
+				return
+			}
+			logger.InfoCF("whatsapp", "Force-disconnecting stale WhatsApp websocket before reconnect", map[string]any{"reason": reason})
+			client.Disconnect()
+			select {
+			case <-c.runCtx.Done():
+				return
+			case <-time.After(forceDisconnectPauseDelay):
+			}
+		}
+
+		logger.InfoCF("whatsapp", "WhatsApp reconnecting", map[string]any{
+			"reason":  reason,
+			"force":   forceDisconnect,
+			"backoff": backoff.String(),
+		})
 		err := client.Connect()
 		if err == nil {
-			logger.InfoC("whatsapp", "WhatsApp reconnected")
+			c.touchActivity()
+			logger.InfoCF("whatsapp", "WhatsApp reconnected", map[string]any{"reason": reason})
 			return
 		}
 
-		logger.WarnCF("whatsapp", "WhatsApp reconnect failed", map[string]any{"error": err.Error()})
+		if errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+			if !forceDisconnect && client.IsConnected() && client.IsLoggedIn() {
+				c.touchActivity()
+				logger.InfoCF("whatsapp", "WhatsApp already connected during reconnect", map[string]any{"reason": reason})
+				return
+			}
+			// Half-open / zombie socket: tear it down so the next attempt connects cleanly.
+			logger.WarnCF("whatsapp", "WhatsApp reconnect hit ErrAlreadyConnected; forcing Disconnect()", map[string]any{"reason": reason})
+			client.Disconnect()
+			forceDisconnect = true
+		} else {
+			logger.WarnCF("whatsapp", "WhatsApp reconnect failed", map[string]any{
+				"reason": reason,
+				"error":  err.Error(),
+			})
+		}
 
 		select {
 		case <-c.runCtx.Done():
@@ -561,8 +779,12 @@ func (c *WhatsAppNativeChannel) Send(ctx context.Context, msg bus.OutboundMessag
 	id, err := c.sendWA(ctx, client, to, waMsg)
 	if err != nil {
 		logger.WarnCF("whatsapp", "WhatsApp send failed", map[string]any{"chat": msg.ChatID, "error": err.Error()})
+		if errors.Is(err, whatsmeow.ErrMessageTimedOut) || errors.Is(err, whatsmeow.ErrNotConnected) {
+			c.triggerReconnect(true, "send_failed")
+		}
 		return nil, fmt.Errorf("whatsapp send: %w", channels.ErrTemporary)
 	}
+	c.touchActivity()
 	return []string{id}, nil
 }
 
